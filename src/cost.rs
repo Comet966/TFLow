@@ -7,7 +7,7 @@ use serde::{Serialize, Serializer};
 
 use crate::rates::{LONG_INPUT_THRESHOLD, Rates, VERSION, auto_review_rate, model_rates};
 use crate::store::prepare_usage;
-use crate::{Platform, UNKNOWN_MODEL, UsageFilter, UsageStore};
+use crate::{Platform, UsageFilter, UsageStore};
 
 const PER_MILLION: u128 = 1_000_000;
 const AMOUNT_SCALE: u128 = PER_MILLION * PER_MILLION;
@@ -180,6 +180,7 @@ impl From<Rates> for AppliedCostRate {
 pub struct CostTotals {
     pub usage: CostUsage,
     pub api_equivalent_usd: CostEstimate,
+    pub api_breakdown: ApiCostBreakdown,
     pub reference_credits: CostEstimate,
 }
 
@@ -187,7 +188,33 @@ impl CostTotals {
     fn merge(&mut self, other: &Self) -> Result<()> {
         self.usage.merge(&other.usage)?;
         self.api_equivalent_usd.merge(&other.api_equivalent_usd)?;
+        self.api_breakdown.merge(&other.api_breakdown)?;
         self.reference_credits.merge(&other.reference_credits)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ApiCostBreakdown {
+    pub input_usd: Option<CostAmount>,
+    pub output_usd: Option<CostAmount>,
+}
+
+impl ApiCostBreakdown {
+    fn merge(&mut self, other: &Self) -> Result<()> {
+        for (target, incoming) in [
+            (&mut self.input_usd, other.input_usd),
+            (&mut self.output_usd, other.output_usd),
+        ] {
+            if let Some(amount) = incoming {
+                *target = Some(CostAmount(
+                    target
+                        .map_or(0, |previous| previous.0)
+                        .checked_add(amount.0)
+                        .context("cost exceeds the supported range")?,
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -217,6 +244,7 @@ pub struct UsageCostReport {
     pub end_ms: i64,
     pub rate_catalog: &'static str,
     pub api_equivalent_usd: CostEstimate,
+    pub api_breakdown: ApiCostBreakdown,
     pub platforms: Vec<PlatformCost>,
     pub models: Vec<ModelCost>,
 }
@@ -260,11 +288,18 @@ impl ModelCostAccumulator {
                     rate.api
                 };
                 self.api_rates.insert(selected);
-                Ok(quote(selected, parts))
+                Ok(quote_parts(selected, parts))
             });
-        self.totals
-            .api_equivalent_usd
-            .observe(api, usage.total_tokens)?;
+        if let Ok([uncached, cached, output]) = api {
+            self.totals.api_breakdown.merge(&ApiCostBreakdown {
+                input_usd: Some(CostAmount(uncached + cached)),
+                output_usd: Some(CostAmount(output)),
+            })?;
+        }
+        self.totals.api_equivalent_usd.observe(
+            api.map(|parts| CostAmount(parts.into_iter().sum())),
+            usage.total_tokens,
+        )?;
 
         self.credit_rate = catalog
             .and_then(|rate| rate.credits)
@@ -298,13 +333,11 @@ impl ModelCostAccumulator {
 }
 
 fn quote(rate: Rates, counts: [u128; 3]) -> CostAmount {
-    CostAmount(
-        rate.micros
-            .into_iter()
-            .zip(counts)
-            .map(|(price, tokens)| u128::from(price) * tokens)
-            .sum(),
-    )
+    CostAmount(quote_parts(rate, counts).into_iter().sum())
+}
+
+fn quote_parts(rate: Rates, counts: [u128; 3]) -> [u128; 3] {
+    std::array::from_fn(|index| u128::from(rate.micros[index]) * counts[index])
 }
 
 impl UsageStore {
@@ -318,15 +351,14 @@ impl UsageStore {
         ensure!(start_ms < end_ms, "cost report start must precede its end");
         let mut statement = prepare_usage(
             &self.connection,
-            "SELECT at_ms, platform, COALESCE(model, ?3), request, input_tokens, cached_input_tokens,
+            "SELECT at_ms, platform, model, request, input_tokens, cached_input_tokens,
                     output_tokens, total_tokens
              FROM canonical
-             WHERE (?4 IS NULL OR platform = ?4) AND (?5 IS NULL OR COALESCE(model, ?3) = ?5)",
+             WHERE (?3 IS NULL OR platform = ?3) AND (?4 IS NULL OR model = ?4)",
         )?;
         let mut rows = statement.query(params![
             start_ms,
             end_ms,
-            UNKNOWN_MODEL,
             filter.platform.map(Platform::name),
             filter.model,
         ])?;
@@ -357,12 +389,14 @@ impl UsageStore {
             .collect();
         let mut by_platform: BTreeMap<Platform, CostTotals> = BTreeMap::new();
         let mut api_equivalent_usd = CostEstimate::default();
+        let mut api_breakdown = ApiCostBreakdown::default();
         for model in &models {
             by_platform
                 .entry(model.platform)
                 .or_default()
                 .merge(&model.totals)?;
             api_equivalent_usd.merge(&model.totals.api_equivalent_usd)?;
+            api_breakdown.merge(&model.totals.api_breakdown)?;
         }
         let platforms = by_platform
             .into_iter()
@@ -380,6 +414,7 @@ impl UsageStore {
             end_ms,
             rate_catalog: VERSION,
             api_equivalent_usd,
+            api_breakdown,
             platforms,
             models,
         })

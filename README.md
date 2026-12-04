@@ -1,11 +1,29 @@
 # Agent Usage Dashboard
 
-一个本地用量看板，计划在同一界面查看 Google Antigravity 和 OpenAI Codex 的 Token 用量、额度、用量热力图和生成速度。
+一个本地桌面用量看板，可在同一界面查看 Google Antigravity 和 OpenAI Codex 的 Token 用量、额度、用量热力图和生成速度。
 
 当前可通过 Rust CLI 导入本机用量记录，查询年度热力图、最近 24 小时趋势、每日用量、缓存命中、生成速度、模型健康状态和用量折算，并刷新两个平台的额度快照。
 
 功能取舍、指标口径与验收条件见 [项目目标与功能范围](docs/project-goals.md)。
 前端规划见 [组件清单](docs/frontend-component-inventory.md) 和 [组件分配清单](docs/frontend-component-allocation.md)。
+
+## 启动桌面开发版
+
+在 macOS 上准备 Node.js 22.12 或更新版本、Rust 和 Xcode 命令行工具，然后在仓库根目录运行：
+
+```sh
+npm ci
+npm run desktop
+```
+
+桌面窗口首次启动时会后台读取本机 Codex 和 Antigravity 记录。用量数据库默认位于应用数据目录。主题、图表配色、字体、显示平台和菜单栏模式自动写入本机应用配置目录的 `preferences.json`，重启时恢复。需要隔离联调数据和设置时，可分别指定路径：
+
+```sh
+AGENT_USAGE_DB="$PWD/target/dashboard-dev.sqlite3" \
+  AGENT_USAGE_PREFERENCES="$PWD/target/dashboard-dev-preferences.json" npm run desktop
+```
+
+`npm run build` 检查 TypeScript 并构建前端资源。界面接入 NumberFlow 库，Pill Nav、Glide Select 和 Animated List 的交互按设计适配为本地组件。点击 macOS 菜单栏图标可重新打开窗口，右键可打开退出菜单。
 
 ## 后端命令行
 
@@ -30,13 +48,15 @@ cargo run --release -- cost --db target/usage.sqlite3
 
 用 `sync --platform codex|antigravity` 独立刷新或重试一个平台。Rust 调用方可用 `UsageStore::sync_platform` 拿到该平台的本轮结果。每个平台独立保存最近一次完成的同步结果、尝试时间、文件计数和错误。结果为 `succeeded`、`partial`（部分文件失败或有解析遗漏）、`failed` 或 `not_found`。只有正常完成时才更新 `last_success_ms`。重试保留此前导入的用量。
 
-`sources` 对应 `UsageStore::source_status`，读取当前发现状态（`found`、`not_found` 或 `unavailable`）、已知来源目录、最近同步结果和历史覆盖，支持单平台与自定义路径。历史覆盖取已入库记录的首末观测时间和去重后的记录数，时间戳为 UTC 毫秒。覆盖为 `null` 表示尚无已入库记录，`last_sync` 为 `null` 表示库中尚无本功能记录的已完成同步。同步覆盖与历史记录按平台保留，自定义路径在每次调用时指定。
+`sources` 对应 `UsageStore::source_status`，读取当前发现状态（`found`、`not_found` 或 `unavailable`）、已知来源目录、最近同步结果和历史覆盖，支持单平台与自定义路径。历史覆盖取已识别模型的记录去重后的首末观测时间和记录数，时间戳为 UTC 毫秒。覆盖为 `null` 表示尚无符合条件的记录，`last_sync` 为 `null` 表示库中尚无本功能记录的已完成同步。同步覆盖与历史记录按平台保留，自定义路径在每次调用时指定。
 
 `report` 默认查询从当前时间往前滚动 24 小时的数据，使用 `--end` 传入 RFC 3339 时间可以复查固定窗口。报告分别显示可辨认的调用和仅能恢复 Token 的旧记录。统计 SQLite 存储在 `--db` 指定的位置，源文件以只读方式访问。
 
+模型字段缺失、为空白或标记为 `unknown`、`未知模型` 的记录从用量、费用、活动和覆盖查询中排除。本机导入记录可在后续同步补齐模型归属后纳入统计。能识别模型但缺少费率的用量仍会显示，健康统计也保留模型已知但请求结果未知的样本。
+
 `heatmap` 和 `hourly` 均输出 JSON，对应 Rust 的 `UsageStore::annual_heatmap` 和 `UsageStore::hourly_usage`。支持 `--end`、`--timezone`、`--platform antigravity|codex|all` 和 `--model`（精确匹配日志里的模型名称）。默认时区为 UTC，时间戳单位为毫秒，查询区间包含起点并排除终点。
 
-- `heatmap` 返回过去 12 个月的逐日统计和总计。每天的 `coverage` 根据所选平台的首末导入记录标记为 `observed`、`partial` 或 `unobserved`。覆盖状态反映本机已观测的历史区间。
+- `heatmap` 返回过去 12 个月的逐日统计和总计。每天的 `coverage` 根据所选平台已识别模型的首末观测时间标记为 `observed`、`partial` 或 `unobserved`。
 - `hourly` 返回本地小时边界和按平台、模型分组的序列。滚动窗口首尾按实际时间裁切。每个模型的饼图数值由同一条小时序列加总，`call_share` 和 `token_share` 为 0 到 1 的份额。总量为零或模型没有有效 Token 记录时，对应份额为 `null`。
 - 两个接口都返回已记录的 Token 和可确认的调用次数。 `missing_token_records` 记录缺少 Token 的样本，`usage_only_records` 记录仅能恢复用量的样本。
 
@@ -46,7 +66,7 @@ cargo run --release -- cost --db target/usage.sqlite3
 
 `speed` 对应 `UsageStore::request_speeds` 和 `UsageStore::live_speeds`。`recent` 返回最近 24 小时内按完成时间倒序的请求，默认 50 条，支持 `--limit`（1 到 1000）、`--platform` 和 `--model`。速度使用客户端报告的输出 Token，包含平台计入输出的推理 Token。Codex 从请求起点线索（任务开始、用户输入或工具返回）计至最终用量事件。Antigravity 优先使用首 Token 等待与流式耗时之和，其次使用对应生成步骤的时间戳。两种口径都包含首 Token 等待。计算速度时将不足 500 ms 的正耗时按 500 ms 计。失败、取消、缺少计数或耗时，以及超过 15 分钟的样本仍可列出，速度为 `null`。旧版 Codex 只有累计用量的记录仍计入用量统计。
 
-加 `--watch` 后增量读取当前客户端日志，每轮间隔 2 秒并输出一行 JSON。`in_flight` 由本机活动事件推断，Antigravity 需要日志写入开放的生成步骤。进行中速度按近期完成样本的总输出量除以总耗时估算，依次使用同会话（10 分钟内最近 3 条）、同模型和同平台（30 分钟内最近 10 条）。没有可用样本时估算值为 `null`。请求结束后以它自己的完成统计为准。源日志延迟或请求短于轮询间隔时，监控可能只看到完成记录。显式传入 `--end` 时只查询历史完成请求。
+加 `--watch` 后增量读取当前客户端日志，每轮间隔 2 秒并输出一行 JSON。`in_flight` 由本机活动事件推断，Antigravity 需要日志写入开放的生成步骤。生成中尚无模型名称时，可用已完成记录中关联到同一模型编号的名称。进行中速度按近期完成样本的总输出量除以总耗时估算，依次使用同会话（10 分钟内最近 3 条）、同模型和同平台（30 分钟内最近 10 条）。没有可用样本时估算值为 `null`。请求结束后以它自己的完成统计为准。源日志延迟或请求短于轮询间隔时，监控可能只看到完成记录。显式传入 `--end` 时只查询历史完成请求。
 
 `health` 对应 `UsageStore::model_health`，按平台和模型汇总滚动 24 小时的成功、失败、取消和未知次数。可用 `--end` 固定窗口，或用 `--platform`、`--model` 筛选。`success_rate` 为成功次数 ÷（成功次数 + 失败次数），无已知结果时为 `null`。`avg_latency_ms` 是有效成功请求的端到端耗时均值。`avg_output_tps` 是有效成功请求的总输出 Token ÷ 总测量耗时，沿用 `speed` 的 500 ms 下限。两个指标各自返回有效样本数。
 
@@ -78,7 +98,7 @@ API 等价费用采用内置版本的 OpenAI API 和 Gemini Developer API Standa
 
 - `agent-usage://source` 发布同步进行中和结束事件。导入进度报告已处理项和失败数。
 - `agent-usage://quota` 提示对应平台额度快照已可重新查询。额度快照仍按平台保存。Codex 当前账号按需查询且只在返回值中提供。Antigravity 的 CLI 用量响应未提供账号标识，返回 `null`。
-- `hourly` 分平台返回小时观测覆盖。覆盖依据是已导入观测的首末时间。`health` 按相同小时边界返回状态和可识别的失败类别。
+- `hourly` 分平台返回小时观测覆盖。覆盖依据是已识别模型的首末观测时间。`health` 按相同小时边界返回状态和可识别的失败类别。
 - `requests` 按结束时间分页，下一页复用首屏的 `end_ms` 和返回的游标。`request_detail` 返回计时依据和推算起点。Antigravity 原始生成元数据可用时，另返回首 Token 和流式耗时。
 - `activity` 返回近期可观测的会话阶段与每秒速度点。已完成耗时按区间摊分，进行中按近况估算，两者使用独立字段。
 
@@ -96,9 +116,10 @@ API 等价费用采用内置版本的 OpenAI API 和 Gemini Developer API Standa
 | 额度与重置 | 显示各平台返回的额度窗口、剩余比例、重置时间和最后更新时间。 |
 | 模型健康 | 展示本机观测的调用状态、成功率、延迟与输出吞吐。 |
 | 缓存命中 | 按平台和模型汇总缓存读取 Token 与 Token 命中率。 |
-| 主题与配色 | 支持浅色、深色、跟随系统和独立的图表配色。 |
+| 主题与配色 | 支持浅色、深色与跟随系统。配色应用于窗口、侧栏、面板和图表。 |
 | 用量折算 | 按模型与 Token 类别的费率计算参考消耗，显示费率来源和单位。官方额度、参考 credits 和 API 等价费用各自标注。 |
 | 生成速度 | 显示活跃会话的实时速度和最近请求的平均速度（tok/s）。进行中的估算值和响应完成后的速度分开标注。 |
+| macOS 菜单栏 | 每 250 毫秒刷新过去 3 秒的 TPS。按平台累加窗口内已完成请求和生成中估算的贡献，已完成记录接替对应估算。可同时显示 GPT 和 Agy，也可仅显示 TPS 更高的平台。绿弧表示剩余可用额度。 |
 | 数据源状态 | 显示各平台的历史覆盖范围和最近一次更新。记录缺失、读取失败和实际零用量使用不同状态。 |
 
 ## 后端思路

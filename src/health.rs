@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use crate::speed::{output_sample, read_platform, valid_duration};
 use crate::store::prepare_usage;
-use crate::{DAY_MS, Platform, UNKNOWN_MODEL, UsageFilter, UsageStore};
+use crate::{DAY_MS, Platform, UsageFilter, UsageStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,7 +100,7 @@ impl UsageStore {
             .collect();
         let mut statement = prepare_usage(
             &self.connection,
-            "SELECT platform, coalesce(model, ?5) AS label, request_key, source,
+            "SELECT platform, model, request_key, source,
                     at_ms, outcome, duration_ms, output_tokens, failure_kind
              FROM (
                  SELECT platform, model, key AS request_key, 0 AS source, at_ms,
@@ -109,17 +109,16 @@ impl UsageStore {
                  UNION ALL
                  SELECT 'codex', model, 'terminal:' || session || ':' || turn_id, 1,
                         at_ms, outcome, NULL, NULL, failure_kind
-                 FROM codex_request_terminals WHERE at_ms >= ?1 AND at_ms < ?2
+                 FROM known_terminals
              )
-             WHERE (?3 IS NULL OR platform = ?3) AND (?4 IS NULL OR label = ?4)
-             ORDER BY platform, label, at_ms DESC, request_key",
+             WHERE (?3 IS NULL OR platform = ?3) AND (?4 IS NULL OR model = ?4)
+             ORDER BY platform, model, at_ms DESC, request_key",
         )?;
         let mut rows = statement.query(params![
             start_ms,
             end_ms,
             filter.platform.map(Platform::name),
             filter.model,
-            UNKNOWN_MODEL,
         ])?;
 
         let mut groups: Vec<HealthAccumulator> = Vec::new();

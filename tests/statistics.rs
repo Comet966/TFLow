@@ -105,6 +105,14 @@ fn cost_applies_per_request_context_and_date_tiers_and_keeps_unknowns_visible() 
     assert_eq!(sol.api_rates.len(), 2);
     let api = &sol.totals.api_equivalent_usd;
     assert_eq!(api.amount.unwrap().to_string(), "1.087004");
+    assert_eq!(
+        sol.totals.api_breakdown.input_usd.unwrap().to_string(),
+        "1.062004"
+    );
+    assert_eq!(
+        sol.totals.api_breakdown.output_usd.unwrap().to_string(),
+        "0.025"
+    );
     assert_eq!(api.priced.records, 2);
     assert_eq!(
         api.unpriced[&CostGap::UnknownContextTier].known_tokens,
@@ -156,6 +164,86 @@ fn cost_applies_per_request_context_and_date_tiers_and_keeps_unknowns_visible() 
     assert_eq!(
         report.api_equivalent_usd.amount.unwrap().to_string(),
         "1.087562"
+    );
+    assert_eq!(
+        report.api_breakdown.input_usd.unwrap().to_string(),
+        "1.062262"
+    );
+    assert_eq!(
+        report.api_breakdown.output_usd.unwrap().to_string(),
+        "0.0253"
+    );
+}
+
+#[test]
+fn usage_reports_discard_unknown_model_records_after_deduplication() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("usage.sqlite3");
+    drop(UsageStore::open(&path).unwrap());
+    let db = Connection::open(&path).unwrap();
+    let start = ms("2026-11-01T00:00:00Z");
+    let end = ms("2026-11-01T16:00:00Z");
+    for (key, dedup, model, request, tokens, priority) in [
+        ("named", None, Some("gpt-6.2-sol"), true, 40, 30),
+        ("unpriced", None, Some("unpriced-model"), true, 60, 30),
+        ("missing", None, None, true, 100, 30),
+        ("blank", None, Some(" \t "), false, 200, 30),
+        ("unknown-en", None, Some(" Unknown "), true, 300, 30),
+        ("unknown-zh", None, Some("未知模型"), true, 400, 30),
+        ("unknown-winner", Some("duplicate"), None, true, 500, 40),
+        (
+            "known-copy",
+            Some("duplicate"),
+            Some("gpt-6.2-sol"),
+            true,
+            500,
+            30,
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO usage_records (platform, key, dedup_key, session, model, at_ms, request,
+                input_tokens, cached_input_tokens, output_tokens, total_tokens, priority)
+             VALUES ('codex', ?1, ?2, 'fixture', ?3, ?4, ?5, 0, 0, ?6, ?6, ?7)",
+            params![key, dedup, model, start + 1000, request, tokens, priority],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let store = UsageStore::open_existing(&path).unwrap();
+    let models = store.model_usage(start, end).unwrap();
+    assert_eq!(
+        models
+            .iter()
+            .map(|row| (row.model.as_str(), row.total_tokens))
+            .collect::<Vec<_>>(),
+        [("unpriced-model", Some(60)), ("gpt-6.2-sol", Some(40))]
+    );
+
+    let utc = chrono_tz::UTC;
+    let filter = UsageFilter::default();
+    let daily = store
+        .daily_usage(end, utc, DailyPeriod::Today, filter)
+        .unwrap();
+    let hourly = store.hourly_usage(end, utc, filter).unwrap();
+    let heatmap = store.annual_heatmap(end, utc, filter).unwrap();
+    let expected = UsageTotals {
+        calls: 2,
+        total_tokens: 100,
+        ..Default::default()
+    };
+    assert_eq!(daily.totals.usage, expected);
+    assert_eq!(hourly.totals, expected);
+    assert_eq!(heatmap.totals, expected);
+    assert_eq!(heatmap.days.last().unwrap().totals, expected);
+
+    let costs = store.usage_cost(start, end, filter).unwrap();
+    assert_eq!(costs.models.len(), 2);
+    let api = costs.api_equivalent_usd;
+    assert_eq!((api.priced.records, api.priced.known_tokens), (1, Some(40)));
+    let missing_rate = &api.unpriced[&CostGap::MissingApiRate];
+    assert_eq!(
+        (missing_rate.records, missing_rate.known_tokens),
+        (1, Some(60))
     );
 }
 
@@ -563,6 +651,69 @@ fn annual_heatmap_groups_by_local_date_and_marks_observed_coverage() {
         .unwrap();
     assert_eq!(midnight.days.last().unwrap().date.to_string(), "2024-02-29");
     assert_eq!(midnight.totals.total_tokens, 303);
+}
+
+#[test]
+fn coverage_counts_exact_millisecond_boundaries_and_ignores_noncanonical_observations() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("usage.sqlite3");
+    let store = UsageStore::open(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    for (model, at) in [
+        ("suppressed", "2026-10-29T12:00:00Z"),
+        ("duplicate", "2026-10-30T12:00:00Z"),
+        ("first", "2026-11-01T00:00:00Z"),
+        ("last", "2026-11-01T23:59:59.999Z"),
+        ("future_winner", "2026-11-03T12:00:00Z"),
+    ] {
+        add(&db, "codex", model, at, true, Some(1));
+    }
+    db.execute_batch(
+        "UPDATE usage_records SET suppressed = 1 WHERE model = 'suppressed';
+         UPDATE usage_records SET dedup_key = 'copied' WHERE model IN ('duplicate', 'future_winner');
+         UPDATE usage_records SET priority = 40 WHERE model = 'future_winner';",
+    )
+    .unwrap();
+
+    let end = ms("2026-11-02T00:00:00Z");
+    let utc = chrono_tz::UTC;
+    let filter = UsageFilter {
+        platform: Some(Platform::Codex),
+        model: Some("first"),
+    };
+    let hourly = store.hourly_usage(end, utc, filter).unwrap();
+    assert_eq!(hourly.totals.calls, 1);
+    assert!(
+        hourly
+            .buckets
+            .iter()
+            .all(|bucket| bucket.coverage[0].state == DayCoverage::Observed)
+    );
+    let heatmap = store.annual_heatmap(end, utc, filter).unwrap();
+    let coverage = |day: &str| {
+        heatmap
+            .days
+            .iter()
+            .find(|cell| cell.date.to_string() == day)
+            .unwrap()
+            .coverage
+    };
+    assert_eq!(coverage("2026-10-29"), DayCoverage::Unobserved);
+    assert_eq!(coverage("2026-10-30"), DayCoverage::Unobserved);
+    assert_eq!(coverage("2026-11-01"), DayCoverage::Observed);
+    let date = DailyPeriod::Date(NaiveDate::from_ymd_opt(2026, 11, 1).unwrap());
+    assert_eq!(
+        store.daily_usage(end, utc, date, filter).unwrap().days[0].coverage,
+        DayCoverage::Observed
+    );
+    assert_eq!(
+        store
+            .daily_usage(end, utc, date, UsageFilter::default())
+            .unwrap()
+            .days[0]
+            .coverage,
+        DayCoverage::Partial
+    );
 }
 
 #[test]

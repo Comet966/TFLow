@@ -90,7 +90,7 @@ impl DatabaseVersion {
             Err(error) => return Err(error),
         };
         Ok(Self {
-            revision: 3,
+            revision: 4,
             file: FileVersion::at(path)?,
             wal,
         })
@@ -176,7 +176,10 @@ fn import_file(connection: &mut Connection, path: &Path) -> Result<Option<Import
         let model = started_ms.and_then(|_| {
             generations.values().find_map(|generation| {
                 if generation.steps.contains(index) {
-                    generation.model.as_deref()
+                    generation
+                        .model
+                        .as_deref()
+                        .filter(|model| known_label(model))
                 } else {
                     None
                 }
@@ -200,10 +203,12 @@ fn import_file(connection: &mut Connection, path: &Path) -> Result<Option<Import
             path,
             &session,
             model,
+            started_ms.and(step.model_id),
             (started_ms, observed_ms, phase),
         )?;
     }
     let mut recorded_steps = HashSet::new();
+    let mut model_labels = BTreeMap::new();
 
     for (index, generation) in generations {
         let planner = generation
@@ -233,6 +238,16 @@ fn import_file(connection: &mut Connection, path: &Path) -> Result<Option<Import
             imported.missing_timestamps += 1;
             continue;
         };
+        if let Some(model_id) = planner.and_then(|step| step.model_id)
+            && let Some(model) = generation.model.as_ref().filter(|model| known_label(model))
+        {
+            let label = model_labels
+                .entry(model_id)
+                .or_insert_with(|| (at_ms, model.clone()));
+            if at_ms > label.0 {
+                *label = (at_ms, model.clone());
+            }
+        }
         let key = format!("generation:{session}:{index}");
         let response = generation
             .response
@@ -280,6 +295,18 @@ fn import_file(connection: &mut Connection, path: &Path) -> Result<Option<Import
         }
     }
 
+    // A new session can report the same model ID before it writes a generation label.
+    if !model_labels.is_empty() {
+        let mut save_label = tx.prepare_cached(
+            "INSERT INTO antigravity_model_labels (model_id, model, observed_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(model_id) DO UPDATE SET model = excluded.model, observed_ms = excluded.observed_ms
+             WHERE excluded.observed_ms > antigravity_model_labels.observed_ms",
+        )?;
+        for (id, (observed_ms, model)) in model_labels {
+            save_label.execute(rusqlite::params![id, model, observed_ms])?;
+        }
+    }
+
     for (index, step) in &steps {
         if !step.is_planner()
             || step.is_open()
@@ -319,6 +346,10 @@ fn import_file(connection: &mut Connection, path: &Path) -> Result<Option<Import
 fn inherited(fork: Option<i64>, time: Option<i64>) -> bool {
     fork.zip(time)
         .is_some_and(|(fork, time)| time < fork - 2000)
+}
+
+fn known_label(model: &str) -> bool {
+    !model.is_empty() && !model.eq_ignore_ascii_case("unknown") && model != "未知模型"
 }
 
 fn fork_started(connection: &Connection, imported: &mut Imported) -> Result<Option<i64>> {
@@ -438,6 +469,7 @@ struct Step {
     kind: i64,
     status: i64,
     time: Timing,
+    model_id: Option<i64>,
     response: Option<String>,
     tokens: Option<Tokens>,
 }
@@ -488,20 +520,23 @@ fn decode_step(data: &[u8], step: &mut Step) -> Result<()> {
     let mut cursor = Cursor::new(data);
     let mut wire = Wire::new(&mut cursor, 0..data.len() as u64);
     while let Some((field, value)) = wire.next_field()? {
-        if let Value::Bytes(range) = value {
-            match field {
-                1 => step.time.created = wire.milliseconds(range, true)?,
-                7 => step.time.finished_generating = wire.milliseconds(range, true)?,
-                8 => step.time.completed = wire.milliseconds(range, true)?,
-                9 if step.is_planner() => {
-                    let usage = decode_usage(&mut wire.message(range))?;
-                    step.tokens = usage.tokens;
-                    step.response = usage.response;
-                }
-                22 => step.time.last_chunk = wire.milliseconds(range, true)?,
-                32 => step.time.started = wire.milliseconds(range, true)?,
-                _ => {}
+        match (field, value) {
+            (1, Value::Bytes(range)) => step.time.created = wire.milliseconds(range, true)?,
+            (7, Value::Bytes(range)) => {
+                step.time.finished_generating = wire.milliseconds(range, true)?
             }
+            (8, Value::Bytes(range)) => step.time.completed = wire.milliseconds(range, true)?,
+            (9, Value::Bytes(range)) if step.is_planner() => {
+                let usage = decode_usage(&mut wire.message(range))?;
+                step.tokens = usage.tokens;
+                step.response = usage.response;
+            }
+            (11, Value::Varint(id)) if step.is_planner() => {
+                step.model_id = i64::try_from(id).ok().filter(|id| *id > 0);
+            }
+            (22, Value::Bytes(range)) => step.time.last_chunk = wire.milliseconds(range, true)?,
+            (32, Value::Bytes(range)) => step.time.started = wire.milliseconds(range, true)?,
+            _ => {}
         }
     }
     Ok(())

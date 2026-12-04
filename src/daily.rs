@@ -6,9 +6,9 @@ use chrono_tz::Tz;
 use rusqlite::params;
 use serde::Serialize;
 
-use crate::statistics::{day_coverage, local_date, midnight, observed_dates};
+use crate::statistics::{day_coverage, local_date, midnight, observed_bounds};
 use crate::store::prepare_usage;
-use crate::{DayCoverage, Platform, UNKNOWN_MODEL, UsageFilter, UsageStore, UsageTotals};
+use crate::{DayCoverage, Platform, UsageFilter, UsageStore, UsageTotals};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum DailyPeriod {
@@ -140,22 +140,21 @@ impl UsageStore {
         };
         let start_ms = midnight(first, timezone)?;
         let snapshot = self.connection.unchecked_transaction()?;
-        let bounds = observed_dates(&snapshot, as_of_ms, timezone, filter.platform)?;
+        let bounds = observed_bounds(&snapshot, as_of_ms, filter.platform)?;
         let mut days: BTreeMap<_, UsageBreakdown> = BTreeMap::new();
         let mut models: BTreeMap<_, UsageBreakdown> = BTreeMap::new();
         {
             let mut statement = prepare_usage(
                 &snapshot,
-                "SELECT at_ms, platform, COALESCE(model, ?3), request, total_tokens,
+                "SELECT at_ms, platform, model, request, total_tokens,
                         input_tokens, cached_input_tokens, cache_write_input_tokens,
                         output_tokens, reasoning_output_tokens
                  FROM canonical
-                 WHERE (?4 IS NULL OR platform = ?4) AND (?5 IS NULL OR COALESCE(model, ?3) = ?5)",
+                 WHERE (?3 IS NULL OR platform = ?3) AND (?4 IS NULL OR model = ?4)",
             )?;
             let mut rows = statement.query(params![
                 start_ms,
                 end_ms,
-                UNKNOWN_MODEL,
                 filter.platform.map(Platform::name),
                 filter.model,
             ])?;
@@ -191,7 +190,6 @@ impl UsageStore {
         }
         snapshot.commit()?;
 
-        let platforms = if filter.platform.is_some() { 1 } else { 2 };
         let mut totals = UsageBreakdown::default();
         let mut daily = Vec::new();
         for date in first.iter_days().take_while(|&date| date <= last) {
@@ -199,7 +197,7 @@ impl UsageStore {
             totals.add(&day)?;
             daily.push(DailyUsageDay {
                 date,
-                coverage: day_coverage(date, &bounds, platforms),
+                coverage: day_coverage(date, timezone, &bounds)?,
                 totals: day.finish(),
             });
         }

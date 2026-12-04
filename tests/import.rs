@@ -92,16 +92,13 @@ fn source_status_survives_reopen_and_one_platform_can_be_retried_independently()
     fs::write(agy.join("broken.db"), "not a database").unwrap();
     let log = sessions.join("rollout-source.jsonl");
     let usage = tokens(5, 2, 3);
+    let mut payload = response("thread", "one", "one", &usage, &usage);
+    payload["model"] = json!("codex fixture");
     append_rows(
         &log,
         &[
             log_row(0, 0, "session_meta", json!({"id": "thread"})),
-            log_row(
-                1,
-                1,
-                "token_usage_record",
-                response("thread", "one", "one", &usage, &usage),
-            ),
+            log_row(1, 1, "token_usage_record", payload),
         ],
     );
     let report = store.sync(&sources);
@@ -124,7 +121,8 @@ fn source_status_survives_reopen_and_one_platform_can_be_retried_independently()
     let codex_run = codex_status.last_sync.unwrap();
     assert_eq!(codex_run.state, SourceSyncState::Succeeded);
 
-    let (valid, _) = antigravity_db(&agy.join("valid.db"), 1_790_000_000);
+    let (valid, usage) = antigravity_db(&agy.join("valid.db"), 1_790_000_000);
+    add_generation(&valid, 1, &usage);
     drop(valid);
     let partial = store.sync_selected(&sources, Some(antigravity));
     assert_eq!(
@@ -255,6 +253,55 @@ fn codex_handles_partial_appends_and_deduplicates_archives_and_snapshots() {
     fs::write(archive.join("rollout-fixture.jsonl.zst"), compressed).unwrap();
     assert_eq!(store.sync(&sources).codex.rows_changed, 0);
     assert_eq!(view(&store), before);
+}
+
+#[test]
+fn codex_recovers_unterminated_archive_records_from_existing_checkpoints() {
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path();
+    let sessions = home.join("sessions");
+    let archives = home.join("archived_sessions");
+    fs::create_dir(&sessions).unwrap();
+    fs::create_dir(&archives).unwrap();
+    let live = sessions.join("rollout-tail.jsonl");
+    let archive = archives.join("rollout-tail.jsonl");
+    append_rows(
+        &live,
+        &[log_row(0, 0, "session_meta", json!({"id":"tail"}))],
+    );
+    let usage = tokens(6, 1, 4);
+    let record = |time, id| {
+        let mut payload = response("tail", "turn", id, &usage, &usage);
+        payload["model"] = json!("codex fixture");
+        log_row(time, time as u64, "token_usage_record", payload).to_string()
+    };
+    append(&live, record(1, "first").as_bytes());
+    let sources = Sources {
+        codex_home: Some(home.to_owned()),
+        antigravity_roots: vec![],
+    };
+    let db = home.join("usage.sqlite3");
+    let mut store = UsageStore::open(&db).unwrap();
+    assert_eq!(store.sync(&sources).codex.rows_changed, 0);
+    fs::rename(&live, &archive).unwrap();
+    // Older importers saved the same pre-tail offset for plain archives and live logs.
+    Connection::open(&db).unwrap().execute(
+        "UPDATE source_state SET path=?1, state=json_remove(state, '$.archive_tail_checked') WHERE path=?2",
+        params![archive.as_os_str().as_encoded_bytes(), live.as_os_str().as_encoded_bytes()],
+    ).unwrap();
+    assert_eq!(store.sync(&sources).codex.rows_changed, 1);
+    assert_model(&view(&store)[0], "codex fixture", 1, 0, 10);
+    assert_eq!(store.sync(&sources).codex.unchanged, 1);
+
+    let second = record(2, "second");
+    let (prefix, suffix) = second.as_bytes().split_at(second.len() / 2);
+    append(&archive, b"\n");
+    append(&archive, prefix);
+    assert_eq!(store.sync(&sources).codex.rows_changed, 0);
+    assert_eq!(store.sync(&sources).codex.unchanged, 1);
+    append(&archive, suffix);
+    assert_eq!(store.sync(&sources).codex.rows_changed, 1);
+    assert_model(&view(&store)[0], "codex fixture", 2, 0, 20);
 }
 
 #[test]
@@ -394,6 +441,14 @@ fn codex_uses_the_next_tool_result_to_time_a_request_and_replaces_its_estimate()
     let trend = store.speed_series(base + 11000, 10, filter).unwrap();
     assert_eq!(trend[1].completed_tps, Some(10.0));
     assert_eq!(trend[9].estimated_tps, Some(10.0));
+    let snapshot = store.activity_snapshot(base + 11000, 10, filter).unwrap();
+    assert_eq!(snapshot.sessions[0].phase, ActivityPhase::Generating);
+    assert_eq!(snapshot.sessions[0].session, snapshot.live[0].session);
+    assert_eq!(snapshot.series[1].completed_tps, trend[1].completed_tps);
+    assert_eq!(
+        snapshot.series[9].estimated_tps,
+        snapshot.live[0].estimated_output_tps
+    );
     assert!(store.live_speeds(base + 311000, filter).unwrap().is_empty());
 
     drop(store);
@@ -608,20 +663,89 @@ fn antigravity_db(path: &Path, seconds: u64) -> (Connection, Vec<u8>) {
     (source, usage)
 }
 
-fn add_generation(connection: &Connection, usage: &[u8]) {
+fn add_generation(connection: &Connection, step: u8, usage: &[u8]) {
     let mut chat = Vec::new();
     bytes(&mut chat, 4, usage);
     bytes(&mut chat, 5, &vec![0; 2 * 1024 * 1024]);
     bytes(&mut chat, 21, b"Gemini fixture");
     let mut generation = Vec::new();
     bytes(&mut generation, 1, &chat);
-    bytes(&mut generation, 2, &[1]);
+    bytes(&mut generation, 2, &[step]);
     connection
         .execute(
-            "INSERT INTO gen_metadata VALUES (1, ?1, ?2)",
-            params![generation, generation.len()],
+            "INSERT INTO gen_metadata VALUES (?1, ?2, ?3)",
+            params![step, generation, generation.len()],
         )
         .unwrap();
+}
+
+#[test]
+fn antigravity_resolves_open_planner_model_ids_from_other_conversations() {
+    let dir = tempfile::tempdir().unwrap();
+    let conversations = dir.path().join("conversations");
+    fs::create_dir(&conversations).unwrap();
+    let seconds = 1_790_000_000;
+    let base = seconds as i64 * 1000;
+    let model_id = 1532;
+    let step_metadata = |start, end, id| {
+        let mut data = Vec::new();
+        let mut timestamp = Vec::new();
+        field(&mut timestamp, 1, start);
+        bytes(&mut data, 1, &timestamp);
+        if let Some(end) = end {
+            timestamp.clear();
+            field(&mut timestamp, 1, end);
+            bytes(&mut data, 7, &timestamp);
+        }
+        field(&mut data, 11, id);
+        data
+    };
+    let (active, _) = antigravity_db(&conversations.join("active.db"), seconds);
+    let (unattributed, _) = antigravity_db(&conversations.join("unattributed.db"), seconds);
+    for (source, id) in [(&active, model_id), (&unattributed, model_id + 1)] {
+        source
+            .execute(
+                "INSERT INTO steps VALUES (2, 15, 8, ?)",
+                [step_metadata(seconds + 3, None, id)],
+            )
+            .unwrap();
+    }
+    let sources = Sources {
+        codex_home: None,
+        antigravity_roots: vec![conversations.clone()],
+    };
+    let mut store = UsageStore::open(&dir.path().join("usage.sqlite3")).unwrap();
+    let filter = UsageFilter::default();
+    let now = base + 4000;
+    assert_eq!(store.sync(&sources).antigravity.scanned, 2);
+    assert!(store.live_speeds(now, filter).unwrap().is_empty());
+
+    let (sample, usage) = antigravity_db(&conversations.join("sample.db"), seconds);
+    sample
+        .execute(
+            "UPDATE steps SET metadata = ? WHERE idx = 1",
+            [step_metadata(seconds, Some(seconds + 2), model_id)],
+        )
+        .unwrap();
+    add_generation(&sample, 1, &usage);
+    let sync = store.sync(&sources).antigravity;
+    assert_eq!((sync.scanned, sync.unchanged, sync.failed), (1, 2, 0));
+    let activity = store.activity_snapshot(now, 2, filter).unwrap();
+    assert_eq!(activity.sessions.len(), 1);
+    assert_eq!(activity.sessions[0].model, "Gemini fixture");
+    assert_eq!(activity.live.len(), 1);
+    assert_eq!(activity.live[0].session, "active");
+    assert_eq!(activity.live[0].reference, Some(SpeedReference::Model));
+    assert_eq!(activity.live[0].estimated_output_tps, Some(5.0));
+
+    active
+        .execute(
+            "UPDATE steps SET status = 3, metadata = ? WHERE idx = 2",
+            [step_metadata(seconds + 3, Some(seconds + 5), model_id)],
+        )
+        .unwrap();
+    assert_eq!(store.sync(&sources).antigravity.scanned, 1);
+    assert!(store.live_speeds(base + 6000, filter).unwrap().is_empty());
 }
 
 #[test]
@@ -657,6 +781,8 @@ fn antigravity_replaces_an_open_planner_estimate_with_its_own_final_timing() {
             [metadata(seconds + 3, None, &[])],
         )
         .unwrap();
+    add_generation(&source, 1, &first);
+    add_generation(&source, 2, &[]);
     let sources = Sources {
         codex_home: None,
         antigravity_roots: vec![conversations],
@@ -702,6 +828,9 @@ fn antigravity_replaces_an_open_planner_estimate_with_its_own_final_timing() {
             [metadata(seconds + 13, Some(seconds + 14), &second)],
         )
         .unwrap();
+    for step in 3..=5 {
+        add_generation(&source, step, &[]);
+    }
     assert_eq!(store.sync(&sources).antigravity.failed, 0);
     let report = store.model_health(base + 15000, filter, 3).unwrap();
     let model = &report.models[0];
@@ -742,9 +871,9 @@ fn antigravity_reads_wal_enriches_steps_and_deduplicates_copied_responses() {
         antigravity_roots: vec![conversations.clone()],
     };
     assert_eq!(store.sync(&sources).antigravity.rows_changed, 1);
-    assert_model(&view(&store)[0], "未知模型", 1, 0, 130);
+    assert!(view(&store).is_empty());
 
-    add_generation(&first, &usage);
+    add_generation(&first, 1, &usage);
     let update = store.sync(&sources);
     assert_eq!(update.antigravity.scanned, 1);
     assert_eq!(update.antigravity.failed, 0);
@@ -752,7 +881,7 @@ fn antigravity_reads_wal_enriches_steps_and_deduplicates_copied_responses() {
     assert_eq!(view(&store)[0].cached_input_tokens, Some(20));
 
     let (later, usage) = antigravity_db(&conversations.join("copy.db"), 1_795_819_300);
-    add_generation(&later, &usage);
+    add_generation(&later, 1, &usage);
     assert_eq!(store.sync(&sources).antigravity.rows_changed, 1);
     assert_eq!(store.sync(&sources).antigravity.unchanged, 2);
     assert_eq!(view(&store).len(), 1);

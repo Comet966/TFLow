@@ -30,7 +30,7 @@ impl<'a, R: Read + Seek> Wire<'a, R> {
         if self.position == self.end {
             return Ok(None);
         }
-        self.reader.seek(SeekFrom::Start(self.position))?;
+        self.seek_to(self.position)?;
         let key = self.varint()?;
         let field = key >> 3;
         ensure!((1..=0x1fff_ffff).contains(&field), "invalid protobuf field");
@@ -64,7 +64,7 @@ impl<'a, R: Read + Seek> Wire<'a, R> {
         if !(1..=4096).contains(&size) {
             return Ok(None);
         }
-        self.reader.seek(SeekFrom::Start(range.start))?;
+        self.seek_to(range.start)?;
         let mut bytes = vec![0; size as usize];
         self.reader.read_exact(&mut bytes)?;
         let text = String::from_utf8_lossy(&bytes).trim().to_owned();
@@ -78,7 +78,7 @@ impl<'a, R: Read + Seek> Wire<'a, R> {
     ) -> Result<()> {
         ensure!(range.end - range.start <= 65_536, "oversized step indices");
         let mut slice = self.message(range);
-        slice.reader.seek(SeekFrom::Start(slice.position))?;
+        slice.seek_to(slice.position)?;
         while slice.position < slice.end {
             indices.push(i64::from(u32::try_from(slice.varint()?)?));
         }
@@ -118,6 +118,21 @@ impl<'a, R: Read + Seek> Wire<'a, R> {
         Ok(())
     }
 
+    // Nested messages share a reader. Relative seeks let BufReader reuse the
+    // same SQLite BLOB page when returning to a parent or skipping a field.
+    fn seek_to(&mut self, position: u64) -> std::io::Result<()> {
+        let current = self.reader.stream_position()?;
+        if position != current {
+            let offset = i128::from(position) - i128::from(current);
+            if let Ok(offset) = i64::try_from(offset) {
+                self.reader.seek_relative(offset)?;
+            } else {
+                self.reader.seek(SeekFrom::Start(position))?;
+            }
+        }
+        Ok(())
+    }
+
     fn varint(&mut self) -> Result<u64> {
         let mut value = 0;
         for shift in (0..70).step_by(7) {
@@ -132,5 +147,53 @@ impl<'a, R: Read + Seek> Wire<'a, R> {
             }
         }
         bail!("protobuf varint overflow");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, BufReader, Cursor};
+
+    struct Blob<'a> {
+        data: Cursor<&'a [u8]>,
+        reads: usize,
+    }
+
+    impl Read for Blob<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            self.data.read(bytes)
+        }
+    }
+
+    impl Seek for Blob<'_> {
+        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+            self.data.seek(from)
+        }
+    }
+
+    #[test]
+    fn nested_metadata_and_skipped_fields_reuse_buffered_blob_bytes() {
+        // Nested message containing a string and an unread varint, then a parent varint.
+        let data = [10, 6, 10, 2, b'o', b'k', 16, 3, 16, 4];
+        let mut blob = BufReader::new(Blob {
+            data: Cursor::new(&data),
+            reads: 0,
+        });
+        let mut wire = Wire::new(&mut blob, 0..data.len() as u64);
+        let Some((1, Value::Bytes(message))) = wire.next_field().unwrap() else {
+            panic!("missing nested message");
+        };
+        let mut nested = wire.message(message);
+        let Some((1, Value::Bytes(label))) = nested.next_field().unwrap() else {
+            panic!("missing string field");
+        };
+        assert_eq!(nested.text(label).unwrap().as_deref(), Some("ok"));
+        assert!(matches!(
+            wire.next_field().unwrap(),
+            Some((2, Value::Varint(4)))
+        ));
+        assert_eq!(blob.get_ref().reads, 1);
     }
 }

@@ -5,29 +5,104 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Statement, params};
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{Platform, Record, UNKNOWN_MODEL};
+use crate::{Platform, Record};
 
 const APPLICATION_ID: i32 = 0x4155_5347;
+const SCHEMA_VERSION: i32 = 2;
 
-// Choose the winning observation before applying platform or model filters.
-// The duplicate may be outside the reporting window or have a different label.
-const CANONICAL_USAGE: &str = "WITH canonical AS (
-    SELECT record.* FROM usage_records AS record
-    WHERE record.at_ms >= ?1 AND record.at_ms < ?2 AND NOT record.suppressed
-    AND (record.dedup_key IS NULL OR NOT EXISTS (
-        SELECT 1 FROM usage_records AS other
-        WHERE other.platform = record.platform AND other.dedup_key = record.dedup_key
-        AND NOT other.suppressed
-        AND (-other.priority, other.model IS NULL, other.at_ms, other.key)
-            < (-record.priority, record.model IS NULL, record.at_ms, record.key)
-    ))
-)";
+// None is an unclaimed database. Version zero is a usage store predating versioned migrations.
+fn store_version(connection: &Connection) -> Result<Option<i32>> {
+    let (id, version): (i32, i32) = connection.query_row(
+        "SELECT application_id, user_version FROM pragma_application_id, pragma_user_version",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if id == 0 && version == 0 {
+        return Ok(None);
+    }
+    ensure!(
+        id == APPLICATION_ID,
+        "the database is already used by another application"
+    );
+    ensure!(
+        (0..=SCHEMA_VERSION).contains(&version),
+        "unsupported usage database schema version {version}"
+    );
+    Ok(Some(version))
+}
+
+fn migrate(connection: &mut Connection) -> Result<()> {
+    if store_version(connection)? == Some(SCHEMA_VERSION) {
+        return Ok(());
+    }
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Another opener may have completed the migration while we waited for the writer.
+    match store_version(&tx)? {
+        Some(SCHEMA_VERSION) => return Ok(()),
+        None => {
+            let has_objects: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
+                [],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                !has_objects,
+                "the database is already used by another application"
+            );
+            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        }
+        Some(_) => {}
+    }
+    tx.execute_batch(include_str!("schema.sql"))?;
+    let activity_has_phase: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('speed_activity') WHERE name='phase')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !activity_has_phase {
+        tx.execute_batch(
+            "ALTER TABLE speed_activity ADD COLUMN phase TEXT NOT NULL DEFAULT 'unknown';",
+        )?;
+    }
+    let activity_has_model_id: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('speed_activity') WHERE name='model_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !activity_has_model_id {
+        tx.execute_batch("ALTER TABLE speed_activity ADD COLUMN model_id INTEGER;")?;
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+// Also excludes NULL through SQL's three-valued comparison.
+pub(crate) const KNOWN_MODEL: &str =
+    "lower(trim(model, char(9, 10, 11, 12, 13, 32))) NOT IN ('', 'unknown', '未知模型')";
 
 pub(crate) fn prepare_usage<'a>(
     connection: &'a Connection,
     select: &str,
 ) -> rusqlite::Result<Statement<'a>> {
-    connection.prepare(&format!("{CANONICAL_USAGE} {select}"))
+    // Rank against all duplicates before filtering the winning observation. A duplicate
+    // may be outside the reporting window or have a different model label.
+    connection.prepare(&format!(
+        "WITH canonical AS (
+            SELECT record.* FROM usage_records AS record
+            WHERE record.at_ms >= ?1 AND record.at_ms < ?2 AND NOT record.suppressed
+            AND {KNOWN_MODEL}
+            AND (record.dedup_key IS NULL OR NOT EXISTS (
+                SELECT 1 FROM usage_records AS other
+                WHERE other.platform = record.platform AND other.dedup_key = record.dedup_key
+                AND NOT other.suppressed
+                AND (-other.priority, other.model IS NULL, other.at_ms, other.key)
+                    < (-record.priority, record.model IS NULL, record.at_ms, record.key)
+            ))
+        ), known_terminals AS (
+            SELECT * FROM codex_request_terminals WHERE at_ms >= ?1 AND at_ms < ?2 AND {KNOWN_MODEL}
+        ) {select}"
+    ))
 }
 
 pub struct UsageStore {
@@ -54,10 +129,8 @@ impl UsageStore {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .with_context(|| format!("cannot open usage database {}", path.display()))?;
         connection.busy_timeout(Duration::from_secs(10))?;
-        let application_id: i32 =
-            connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
         ensure!(
-            application_id == APPLICATION_ID,
+            store_version(&connection)?.is_some(),
             "the database is not an initialized usage store"
         );
         Ok(Self { connection })
@@ -67,124 +140,35 @@ impl UsageStore {
         let mut connection = Connection::open(path)
             .with_context(|| format!("cannot open usage database {}", path.display()))?;
         connection.busy_timeout(Duration::from_secs(10))?;
-        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let application_id: i32 =
-            tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
-        if application_id != APPLICATION_ID {
-            let tables: i64 = tx.query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
-                [],
-                |row| row.get(0),
-            )?;
-            ensure!(
-                application_id == 0 && tables == 0,
-                "the database is already used by another application"
-            );
-            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-        }
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS usage_records (
-                platform TEXT NOT NULL,
-                key TEXT NOT NULL,
-                dedup_key TEXT,
-                session TEXT NOT NULL,
-                model TEXT,
-                at_ms INTEGER NOT NULL,
-                request INTEGER NOT NULL,
-                outcome TEXT,
-                input_tokens INTEGER,
-                cached_input_tokens INTEGER,
-                cache_write_input_tokens INTEGER,
-                output_tokens INTEGER,
-                reasoning_output_tokens INTEGER,
-                total_tokens INTEGER,
-                duration_ms INTEGER,
-                priority INTEGER NOT NULL,
-                suppressed INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (platform, key)
-            );
-            CREATE INDEX IF NOT EXISTS usage_by_time ON usage_records(at_ms);
-            CREATE INDEX IF NOT EXISTS usage_by_identity
-                ON usage_records(platform, dedup_key) WHERE dedup_key IS NOT NULL;
-            CREATE TABLE IF NOT EXISTS source_state (
-                platform TEXT NOT NULL,
-                path BLOB NOT NULL,
-                state TEXT NOT NULL,
-                PRIMARY KEY (platform, path)
-            );
-            CREATE TABLE IF NOT EXISTS source_sync_runs (
-                platform TEXT PRIMARY KEY,
-                last_run TEXT NOT NULL,
-                finished_ms INTEGER NOT NULL,
-                last_success_ms INTEGER
-            );
-            CREATE TABLE IF NOT EXISTS appearance_preferences (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS quota_snapshots (
-                platform TEXT PRIMARY KEY,
-                started_ms INTEGER NOT NULL,
-                finished_ms INTEGER,
-                updated_ms INTEGER,
-                buckets TEXT,
-                error TEXT
-            );
-            CREATE TABLE IF NOT EXISTS speed_activity (
-                platform TEXT NOT NULL,
-                path BLOB NOT NULL,
-                session TEXT NOT NULL,
-                model TEXT,
-                started_ms INTEGER,
-                observed_ms INTEGER NOT NULL,
-                phase TEXT NOT NULL DEFAULT 'unknown',
-                PRIMARY KEY (platform, path)
-            );
-            CREATE TABLE IF NOT EXISTS request_timings (
-                platform TEXT NOT NULL,
-                key TEXT NOT NULL,
-                first_token_ms INTEGER NOT NULL,
-                stream_ms INTEGER NOT NULL,
-                PRIMARY KEY (platform, key)
-            );
-            CREATE TABLE IF NOT EXISTS codex_request_terminals (
-                session TEXT NOT NULL,
-                turn_id TEXT NOT NULL,
-                model TEXT,
-                at_ms INTEGER NOT NULL,
-                outcome TEXT NOT NULL,
-                failure_kind TEXT,
-                PRIMARY KEY (session, turn_id)
-            );
-            CREATE INDEX IF NOT EXISTS codex_terminal_by_time ON codex_request_terminals(at_ms);",
-        )?;
-        let activity_has_phase: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('speed_activity') WHERE name='phase')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !activity_has_phase {
-            tx.execute_batch(
-                "ALTER TABLE speed_activity ADD COLUMN phase TEXT NOT NULL DEFAULT 'unknown';",
-            )?;
-        }
-        tx.commit()?;
+        migrate(&mut connection)?;
         Ok(Self { connection })
+    }
+
+    /// Allows the desktop WebView to query while background sources write to the store.
+    pub fn enable_write_ahead_logging(&self) -> Result<()> {
+        let mode: String = self
+            .connection
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        ensure!(
+            mode.eq_ignore_ascii_case("wal"),
+            "could not enable SQLite write-ahead logging"
+        );
+        Ok(())
     }
 
     pub fn model_usage(&self, start_ms: i64, end_ms: i64) -> Result<Vec<ModelUsage>> {
         ensure!(start_ms < end_ms, "usage report start must precede its end");
         let mut statement = prepare_usage(
             &self.connection,
-            "SELECT platform, COALESCE(model, ?3) AS label,
+            "SELECT platform, model,
                     sum(request), sum(1 - request),
                     sum(input_tokens), sum(cached_input_tokens), sum(cache_write_input_tokens),
                     sum(output_tokens), sum(reasoning_output_tokens), sum(total_tokens)
              FROM canonical
-             GROUP BY platform, label
-             ORDER BY platform, sum(total_tokens) DESC, label",
+             GROUP BY platform, model
+             ORDER BY platform, sum(total_tokens) DESC, model",
         )?;
-        let rows = statement.query_map(params![start_ms, end_ms, UNKNOWN_MODEL], |row| {
+        let rows = statement.query_map(params![start_ms, end_ms], |row| {
             Ok(ModelUsage {
                 platform: row.get(0)?,
                 model: row.get(1)?,
@@ -208,8 +192,8 @@ pub(crate) fn load_state<T: DeserializeOwned>(
     path: &Path,
 ) -> Result<Option<T>> {
     let state: Option<String> = connection
+        .prepare_cached("SELECT state FROM source_state WHERE platform = ? AND path = ?")?
         .query_row(
-            "SELECT state FROM source_state WHERE platform = ? AND path = ?",
             params![platform.name(), path.as_os_str().as_encoded_bytes()],
             |row| row.get(0),
         )
@@ -284,7 +268,7 @@ pub(crate) fn record_usage(
             record.model,
             record.at_ms,
             record.request,
-            record.outcome.map( crate::Outcome::name),
+            record.outcome.map(crate::Outcome::name),
             counts.input,
             counts.cache_read,
             counts.cache_write,

@@ -390,8 +390,28 @@ struct Client {
 
 impl Client {
     fn start(name: &str, args: &[&str], writable: bool) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        let client_path = {
+            // Finder-launched apps do not inherit the shell's PATH for CLI shims such as Codex.
+            let inherited = std::env::var_os("PATH");
+            let mut paths: Vec<_> = inherited
+                .as_deref()
+                .into_iter()
+                .flat_map(std::env::split_paths)
+                .collect();
+            if let Some(home) = std::env::var_os("HOME") {
+                paths.push(std::path::PathBuf::from(home).join(".local/bin"));
+            }
+            paths.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
+            std::env::join_paths(paths).ok()
+        };
         let spawn = |program: &std::ffi::OsStr| {
-            Command::new(program)
+            let mut command = Command::new(program);
+            #[cfg(target_os = "macos")]
+            if let Some(path) = &client_path {
+                command.env("PATH", path);
+            }
+            command
                 .args(args)
                 .stdin(if writable {
                     Stdio::piped()

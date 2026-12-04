@@ -91,6 +91,18 @@ struct Checkpoint {
     offset: u64,
     anchor: u64,
     state: ParseState,
+    #[serde(default)]
+    archive_tail_checked: bool,
+}
+
+impl Checkpoint {
+    fn is_current(&self, version: &FileVersion, plain_archive: bool) -> bool {
+        self.revision == IMPORT_REVISION
+            && self.version == *version
+            // Older readers stopped before the last line of a plain archive
+            // when it had no newline. Resume those checkpoints once.
+            && (!plain_archive || self.offset == version.len || self.archive_tail_checked)
+    }
 }
 
 fn import_file(
@@ -100,11 +112,12 @@ fn import_file(
     compressed: bool,
     live: bool,
 ) -> Result<Option<Imported>> {
+    let plain_archive = !compressed && !live;
     let version = FileVersion::at(path)?;
     let previous = load_state::<Checkpoint>(connection, PLATFORM, path)?;
     if previous
         .as_ref()
-        .is_some_and(|previous| previous.revision == IMPORT_REVISION && previous.version == version)
+        .is_some_and(|previous| previous.is_current(&version, plain_archive))
     {
         return Ok(None);
     }
@@ -115,7 +128,7 @@ fn import_file(
     let version = FileVersion::from_metadata(&file.metadata()?)?;
     if previous
         .as_ref()
-        .is_some_and(|previous| previous.revision == IMPORT_REVISION && previous.version == version)
+        .is_some_and(|previous| previous.is_current(&version, plain_archive))
     {
         return Ok(None);
     }
@@ -135,6 +148,7 @@ fn import_file(
     file.seek(SeekFrom::Start(offset))?;
     let bytes = version.len - offset;
     let mut imported = Imported::default();
+    let mut anchor = 0;
     if compressed {
         let decoder = zstd::stream::read::Decoder::new(file.take(bytes))?;
         read_log(
@@ -145,18 +159,6 @@ fn import_file(
             true,
             &mut imported,
         )?;
-        save_state(
-            &tx,
-            PLATFORM,
-            path,
-            &Checkpoint {
-                revision: IMPORT_REVISION,
-                version,
-                offset: 0,
-                anchor: 0,
-                state,
-            },
-        )?;
     } else {
         let limit = (&mut file).take(bytes);
         offset += read_log(
@@ -164,10 +166,10 @@ fn import_file(
             &tx,
             &mut state,
             fallback_session,
-            false,
+            plain_archive,
             &mut imported,
         )?;
-        let anchor = read_anchor(&mut file, offset)?;
+        anchor = read_anchor(&mut file, offset)?;
         if live && let Some(observed_ms) = state.timing.observed_ms {
             let session = state.session.as_deref().unwrap_or(fallback_session);
             let model = state.timing.turn.as_deref().and_then(|turn| {
@@ -183,6 +185,7 @@ fn import_file(
                 path,
                 session,
                 model,
+                None,
                 (
                     state.timing.started_ms,
                     observed_ms,
@@ -196,19 +199,20 @@ fn import_file(
                 ),
             )?;
         }
-        save_state(
-            &tx,
-            PLATFORM,
-            path,
-            &Checkpoint {
-                revision: IMPORT_REVISION,
-                version,
-                offset,
-                anchor,
-                state,
-            },
-        )?;
     }
+    save_state(
+        &tx,
+        PLATFORM,
+        path,
+        &Checkpoint {
+            revision: IMPORT_REVISION,
+            version,
+            offset,
+            anchor,
+            state,
+            archive_tail_checked: plain_archive,
+        },
+    )?;
     tx.commit()?;
     Ok(Some(imported))
 }
@@ -249,6 +253,12 @@ fn read_log(
         match parse_line(&buffer) {
             Ok(Some(event)) => state.apply(connection, event, fallback_session, stats)?,
             Ok(None) => {}
+            // An archive may still be getting copied. Keep its incomplete JSON
+            // available for the next append without replaying preceding lines.
+            Err(error) if !complete && error.is_eof() => {
+                stats.malformed_records += 1;
+                return Ok(consumed - length);
+            }
             Err(_) => stats.malformed_records += 1,
         }
     }

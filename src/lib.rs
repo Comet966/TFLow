@@ -23,19 +23,22 @@ use serde::{Deserialize, Serialize};
 
 pub use chrono_tz::Tz;
 pub use cost::{
-    AppliedCostRate, CostAmount, CostCoverage, CostEstimate, CostGap, CostTotals, CostUsage,
-    ModelCost, PlatformCost, UsageCostReport,
+    ApiCostBreakdown, AppliedCostRate, CostAmount, CostCoverage, CostEstimate, CostGap, CostTotals,
+    CostUsage, ModelCost, PlatformCost, UsageCostReport,
 };
 pub use daily::{CacheUsage, DailyModel, DailyPeriod, DailyUsage, DailyUsageDay, UsageBreakdown};
 pub use health::{CallObservation, CallSource, CallStatus, HealthHour, HealthReport, ModelHealth};
-pub use preferences::{AppearancePreferences, ThemeMode};
+pub use preferences::{
+    AppearancePreferences, DashboardFont, MenuBarMode, ThemeMode, VisiblePlatforms,
+};
 pub use quota::{CurrentAccount, QuotaBucket, QuotaState, QuotaStatus, current_account};
 pub use sources::{
     SourceCoverage, SourceDiscovery, SourceLocation, SourceProgress, SourceStatus, SourceSync,
     SourceSyncState,
 };
 pub use speed::{
-    ActivityPhase, LiveSpeed, RequestCursor, RequestDetail, RequestPage, RequestSpeed,
+    ActivityPhase, ActivitySnapshot, LIVE_TPS_INTERVAL, LIVE_TPS_WINDOW, LiveSpeed,
+    LiveSpeedSummary, LiveTpsTotals, RequestCursor, RequestDetail, RequestPage, RequestSpeed,
     SessionActivity, SpeedPoint, SpeedReference,
 };
 pub use statistics::{
@@ -44,7 +47,6 @@ pub use statistics::{
 };
 pub use store::{ModelUsage, UsageStore};
 
-const UNKNOWN_MODEL: &str = "未知模型";
 pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]

@@ -2,24 +2,32 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_usage::{
-    AppearancePreferences, CurrentAccount, DAY_MS, DailyPeriod, DailyUsage, HealthReport,
-    HourlyUsage, LiveSpeed, Platform, QuotaStatus, RequestCursor, RequestDetail, RequestPage,
-    SessionActivity, SourceProgress, SourceStatus, SourceSync, Sources, SpeedPoint, Tz,
+    ActivitySnapshot, AppearancePreferences, CurrentAccount, DAY_MS, DailyPeriod, DailyUsage,
+    HealthReport, HourlyUsage, LiveSpeed, LiveSpeedSummary, Platform, QuotaStatus, RequestCursor,
+    RequestDetail, RequestPage, SourceProgress, SourceStatus, SourceSync, Sources, Tz,
     UsageCostReport, UsageFilter, UsageHeatmap, UsageStore, current_account,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Builder, Emitter, Manager, RunEvent, Runtime, State};
 
+mod preferences;
+
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub mod menu_bar;
+
 const PLATFORMS: [Platform; 2] = [Platform::Codex, Platform::Antigravity];
+const SOURCE_SYNC_INTERVAL: Duration = Duration::from_millis(500);
 type CommandResult<T> = Result<T, String>;
 
 #[derive(Clone)]
 pub struct BackendOptions {
     pub database: Option<PathBuf>,
+    pub preferences_file: Option<PathBuf>,
     pub source_interval: Option<Duration>,
     pub quota_interval: Option<Duration>,
 }
@@ -28,7 +36,8 @@ impl Default for BackendOptions {
     fn default() -> Self {
         Self {
             database: None,
-            source_interval: Some(Duration::from_secs(2)),
+            preferences_file: None,
+            source_interval: Some(SOURCE_SYNC_INTERVAL),
             quota_interval: Some(Duration::from_secs(300)),
         }
     }
@@ -37,14 +46,16 @@ impl Default for BackendOptions {
 #[derive(Clone)]
 struct Backend {
     database: PathBuf,
+    preferences_file: PathBuf,
     progress: Arc<Mutex<BTreeMap<Platform, Option<SourceProgress>>>>,
     shutdown: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Backend {
-    fn new(database: PathBuf) -> Self {
+    fn new(database: PathBuf, preferences_file: PathBuf) -> Self {
         Self {
             database,
+            preferences_file,
             progress: Default::default(),
             shutdown: Default::default(),
         }
@@ -54,6 +65,10 @@ impl Backend {
         UsageStore::open_existing(&self.database).map_err(error)
     }
 
+    fn appearance(&self) -> CommandResult<AppearancePreferences> {
+        preferences::read(&self.preferences_file)
+    }
+
     fn wait(&self, interval: Duration) -> bool {
         let (lock, signal) = &*self.shutdown;
         let stopped = lock.lock().unwrap();
@@ -61,6 +76,14 @@ impl Backend {
             .wait_timeout_while(stopped, interval, |stopped| !*stopped)
             .unwrap()
             .0
+    }
+
+    fn wait_for_next_tick(&self, started: Instant, interval: Duration) -> bool {
+        // If work exceeded the interval, leave time before trying again.
+        let remaining = interval
+            .checked_sub(started.elapsed())
+            .filter(|delay| !delay.is_zero());
+        self.wait(remaining.unwrap_or(interval))
     }
 
     fn stop(&self) {
@@ -237,13 +260,6 @@ async fn request_detail(
     .await
 }
 
-#[derive(Serialize)]
-struct ActivitySnapshot {
-    sessions: Vec<SessionActivity>,
-    live: Vec<LiveSpeed>,
-    series: Vec<SpeedPoint>,
-}
-
 #[tauri::command]
 async fn activity(
     state: State<'_, Backend>,
@@ -251,15 +267,32 @@ async fn activity(
     seconds: Option<u32>,
 ) -> CommandResult<ActivitySnapshot> {
     read(state, move |store| {
-        let end = query.end()?;
-        let filter = query.filter();
-        Ok(ActivitySnapshot {
-            sessions: store.session_activity(end, filter).map_err(error)?,
-            live: store.live_speeds(end, filter).map_err(error)?,
-            series: store
-                .speed_series(end, seconds.unwrap_or(60), filter)
-                .map_err(error)?,
-        })
+        store
+            .live_activity_snapshot(query.end()?, seconds.unwrap_or(60), query.filter())
+            .map_err(error)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn live_speeds(state: State<'_, Backend>, query: Query) -> CommandResult<Vec<LiveSpeed>> {
+    read(state, move |store| {
+        store
+            .live_speeds(query.end()?, query.filter())
+            .map_err(error)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn live_speed_summary(
+    state: State<'_, Backend>,
+    query: Query,
+) -> CommandResult<LiveSpeedSummary> {
+    read(state, move |store| {
+        store
+            .live_speed_summary(query.end()?, query.filter())
+            .map_err(error)
     })
     .await
 }
@@ -308,6 +341,7 @@ fn sync_source_now<R: Runtime>(
     app: &AppHandle<R>,
     backend: &Backend,
     platform: Platform,
+    manual: bool,
 ) -> CommandResult<SourceSync> {
     {
         let mut progress = backend.progress.lock().unwrap();
@@ -322,38 +356,42 @@ fn sync_source_now<R: Runtime>(
         backend
             .open()?
             .sync_platform_with_progress(&sources, platform, |progress| {
+                if !(manual || progress.initial_import)
+                    || last_event
+                        .is_some_and(|last: Instant| last.elapsed() < Duration::from_millis(150))
+                {
+                    return;
+                }
+                last_event = Some(Instant::now());
                 backend
                     .progress
                     .lock()
                     .unwrap()
                     .insert(platform, Some(progress));
-                if last_event
-                    .is_none_or(|last: Instant| last.elapsed() >= Duration::from_millis(150))
-                {
-                    last_event = Some(Instant::now());
-                    let _ = app.emit(
-                        "agent-usage://source",
-                        SourceEvent {
-                            platform,
-                            running: true,
-                            progress: Some(progress),
-                            error: None,
-                        },
-                    );
-                }
+                let _ = app.emit(
+                    "agent-usage://source",
+                    SourceEvent {
+                        platform,
+                        running: true,
+                        progress: Some(progress),
+                        error: None,
+                    },
+                );
             })
             .map_err(error)
     })();
     backend.progress.lock().unwrap().remove(&platform);
-    let _ = app.emit(
-        "agent-usage://source",
-        SourceEvent {
-            platform,
-            running: false,
-            progress: None,
-            error: result.as_ref().err().map(String::as_str),
-        },
-    );
+    if manual || last_event.is_some() {
+        let _ = app.emit(
+            "agent-usage://source",
+            SourceEvent {
+                platform,
+                running: false,
+                progress: None,
+                error: result.as_ref().err().map(String::as_str),
+            },
+        );
+    }
     result
 }
 
@@ -364,7 +402,7 @@ async fn sync_source<R: Runtime>(
     platform: Platform,
 ) -> CommandResult<SourceSync> {
     let backend = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || sync_source_now(&app, &backend, platform))
+    tauri::async_runtime::spawn_blocking(move || sync_source_now(&app, &backend, platform, true))
         .await
         .map_err(error)?
 }
@@ -410,18 +448,44 @@ async fn account(platform: Platform) -> CommandResult<Option<CurrentAccount>> {
 
 #[tauri::command]
 async fn appearance(state: State<'_, Backend>) -> CommandResult<AppearancePreferences> {
-    read(state, |store| store.appearance().map_err(error)).await
+    let backend = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || backend.appearance())
+        .await
+        .map_err(error)?
 }
 
 #[tauri::command]
-async fn save_appearance(
+async fn save_appearance<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, Backend>,
     preferences: AppearancePreferences,
 ) -> CommandResult<()> {
-    read(state, move |store| {
-        store.save_appearance(&preferences).map_err(error)
-    })
-    .await
+    let path = state.preferences_file.clone();
+    let theme = preferences.theme;
+    tauri::async_runtime::spawn_blocking(move || preferences::save(&path, &preferences))
+        .await
+        .map_err(error)??;
+    apply_native_theme(&app, theme);
+    Ok(())
+}
+
+fn apply_native_theme<R: Runtime>(app: &AppHandle<R>, mode: agent_usage::ThemeMode) {
+    use agent_usage::ThemeMode;
+    use tauri::{Theme, window::Color};
+
+    let (theme, background) = match mode {
+        ThemeMode::System => (None, None),
+        ThemeMode::Light => (Some(Theme::Light), Some(Color(244, 247, 251, 255))),
+        ThemeMode::Dark => (Some(Theme::Dark), Some(Color(20, 30, 42, 255))),
+    };
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(issue) = window.set_theme(theme) {
+            eprintln!("Agent Usage window appearance: {issue}");
+        }
+        if let Err(issue) = window.set_background_color(background) {
+            eprintln!("Agent Usage window background: {issue}");
+        }
+    }
 }
 
 fn start_worker<R: Runtime>(
@@ -430,16 +494,17 @@ fn start_worker<R: Runtime>(
     interval: Duration,
     operation: impl Fn(&AppHandle<R>, &Backend, Platform) + Send + 'static,
 ) {
-    let interval = interval.max(Duration::from_secs(1));
+    let interval = interval.max(SOURCE_SYNC_INTERVAL);
     tauri::async_runtime::spawn_blocking(move || {
         loop {
+            let started = Instant::now();
             for platform in PLATFORMS {
                 if *backend.shutdown.0.lock().unwrap() {
                     return;
                 }
                 operation(&app, &backend, platform);
             }
-            if !backend.wait(interval) {
+            if !backend.wait_for_next_tick(started, interval) {
                 return;
             }
         }
@@ -456,33 +521,75 @@ pub fn attach<R: Runtime>(builder: Builder<R>, options: BackendOptions) -> Build
                         Some(path) => path,
                         None => app.path().app_data_dir()?.join("usage.sqlite3"),
                     };
+                    let preferences_file = match options.preferences_file {
+                        Some(path) => path,
+                        None => app.path().app_config_dir()?.join("preferences.json"),
+                    };
                     if let Some(parent) = database
                         .parent()
                         .filter(|parent| !parent.as_os_str().is_empty())
                     {
                         std::fs::create_dir_all(parent)?;
                     }
-                    UsageStore::open(&database).map_err(|e| std::io::Error::other(error(e)))?;
-                    let backend = Backend::new(database);
+                    let store =
+                        UsageStore::open(&database).map_err(|e| std::io::Error::other(error(e)))?;
+                    if let Err(error) = store.enable_write_ahead_logging() {
+                        eprintln!("Agent Usage SQLite journal: {error}");
+                    }
+                    if let Err(issue) = preferences::migrate(&preferences_file, &store) {
+                        eprintln!("Agent Usage settings migration: {issue}");
+                    }
+                    drop(store);
+                    let backend = Backend::new(database, preferences_file);
                     app.manage(backend.clone());
+                    #[cfg(all(feature = "desktop", target_os = "macos"))]
+                    if let Err(error) = menu_bar::attach(app, backend.clone()) {
+                        eprintln!("Agent Usage menu bar unavailable: {error}");
+                    }
+                    let first_scan_pending =
+                        Arc::new(AtomicBool::new(options.source_interval.is_some()));
                     if let Some(interval) = options.source_interval {
-                        start_worker(app.clone(), backend.clone(), interval, |app, backend, p| {
-                            let _ = sync_source_now(app, backend, p);
-                        });
+                        let pending = first_scan_pending.clone();
+                        start_worker(
+                            app.clone(),
+                            backend.clone(),
+                            interval,
+                            move |app, backend, p| {
+                                let _ = sync_source_now(app, backend, p, false);
+                                if p == Platform::Antigravity {
+                                    pending.store(false, Ordering::Release);
+                                }
+                            },
+                        );
                     }
                     if let Some(interval) = options.quota_interval {
-                        start_worker(app.clone(), backend, interval, |app, backend, p| {
-                            let _ = refresh_quota_now(app, backend, p);
+                        start_worker(app.clone(), backend, interval, move |app, backend, p| {
+                            // Give the first history import priority over quota snapshot writes.
+                            while first_scan_pending.load(Ordering::Acquire) {
+                                if !backend.wait(Duration::from_millis(250)) {
+                                    return;
+                                }
+                            }
+                            if let Err(error) = refresh_quota_now(app, backend, p) {
+                                eprintln!("Agent Usage {p:?} quota snapshot: {error}");
+                            }
                         });
                     }
                     Ok(())
                 })
                 .on_event(|app, event| {
-                    if matches!(event, RunEvent::Exit)
-                        && let Some(backend) = app.try_state::<Backend>()
-                    {
-                        backend.stop();
-                    }
+                    let Some(backend) = app.try_state::<Backend>() else {
+                        return;
+                    };
+                    match event {
+                        RunEvent::Ready => {
+                            if let Ok(saved) = backend.appearance() {
+                                apply_native_theme(app, saved.theme);
+                            }
+                        }
+                        RunEvent::Exit => backend.stop(),
+                        _ => (),
+                    };
                 })
                 .build(),
         )
@@ -495,6 +602,8 @@ pub fn attach<R: Runtime>(builder: Builder<R>, options: BackendOptions) -> Build
             requests,
             request_detail,
             activity,
+            live_speeds,
+            live_speed_summary,
             sources,
             sync_source,
             quota,
@@ -512,7 +621,7 @@ mod tests {
     #[test]
     fn background_worker_checks_each_platform_and_stops_on_signal() {
         let app = tauri::test::mock_app();
-        let backend = Backend::new(PathBuf::from("unused"));
+        let backend = Backend::new(PathBuf::from("unused"), PathBuf::from("unused-preferences"));
         let (sent, received) = std::sync::mpsc::channel();
         start_worker(
             app.handle().clone(),

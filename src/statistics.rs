@@ -7,7 +7,7 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use crate::store::prepare_usage;
-use crate::{DAY_MS, Platform, UNKNOWN_MODEL, UsageStore};
+use crate::{DAY_MS, Platform, UsageStore};
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
 
@@ -121,33 +121,12 @@ impl UsageStore {
             .context("invalid hourly time range")?;
         let mut buckets = hour_buckets(start_ms, end_ms, timezone)?;
         let snapshot = self.connection.unchecked_transaction()?;
-        for platform in [Platform::Antigravity, Platform::Codex] {
-            if filter.platform.is_some_and(|selected| selected != platform) {
-                continue;
-            }
-            let mut query = prepare_usage(
-                &snapshot,
-                "SELECT min(at_ms), max(at_ms) FROM canonical WHERE platform = ?3",
-            )?;
-            let bounds: (Option<i64>, Option<i64>) = query
-                .query_row(params![i64::MIN, end_ms, platform.name()], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?;
+        for bounds in observed_bounds(&snapshot, end_ms, filter.platform)? {
             for bucket in &mut buckets {
-                let state = match bounds {
-                    (Some(first), Some(last))
-                        if first < bucket.start_ms && last >= bucket.end_ms =>
-                    {
-                        DayCoverage::Observed
-                    }
-                    (Some(first), Some(last))
-                        if first < bucket.end_ms && last >= bucket.start_ms =>
-                    {
-                        DayCoverage::Partial
-                    }
-                    _ => DayCoverage::Unobserved,
-                };
-                bucket.coverage.push(HourCoverage { platform, state });
+                bucket.coverage.push(HourCoverage {
+                    platform: bounds.platform,
+                    state: bounds.coverage(bucket.start_ms, bucket.end_ms),
+                });
             }
         }
         let mut series = BTreeMap::new();
@@ -213,7 +192,7 @@ impl UsageStore {
             .context("invalid heatmap date range")?;
         let start_ms = midnight(first_day, timezone)?;
         let snapshot = self.connection.unchecked_transaction()?;
-        let bounds = observed_dates(&snapshot, end_ms, timezone, filter.platform)?;
+        let bounds = observed_bounds(&snapshot, end_ms, filter.platform)?;
         let mut by_day = BTreeMap::new();
         visit_usage(&snapshot, start_ms, end_ms, filter, |record| {
             let day = local_date(record.at_ms, timezone)?;
@@ -224,7 +203,6 @@ impl UsageStore {
         })?;
         snapshot.commit()?;
 
-        let platforms = if filter.platform.is_some() { 1 } else { 2 };
         let mut totals = UsageTotals::default();
         let mut days = Vec::new();
         for date in first_day.iter_days().take_while(|&date| date <= last_day) {
@@ -233,7 +211,7 @@ impl UsageStore {
             days.push(HeatmapDay {
                 date,
                 totals: day,
-                coverage: day_coverage(date, &bounds, platforms),
+                coverage: day_coverage(date, timezone, &bounds)?,
             });
         }
         Ok(UsageHeatmap {
@@ -266,13 +244,12 @@ fn visit_usage(
 ) -> Result<()> {
     let mut statement = prepare_usage(
         connection,
-        "SELECT at_ms, platform, COALESCE(model, ?3), request, total_tokens FROM canonical
-         WHERE (?4 IS NULL OR platform = ?4) AND (?5 IS NULL OR COALESCE(model, ?3) = ?5)",
+        "SELECT at_ms, platform, model, request, total_tokens FROM canonical
+         WHERE (?3 IS NULL OR platform = ?3) AND (?4 IS NULL OR model = ?4)",
     )?;
     let mut rows = statement.query(params![
         start_ms,
         end_ms,
-        UNKNOWN_MODEL,
         filter.platform.map(Platform::name),
         filter.model,
     ])?;
@@ -289,47 +266,73 @@ fn visit_usage(
     Ok(())
 }
 
-pub(crate) fn observed_dates(
+pub(crate) struct ObservedBounds {
+    platform: Platform,
+    endpoints: Option<(i64, i64)>,
+}
+
+impl ObservedBounds {
+    fn coverage(&self, start_ms: i64, end_ms: i64) -> DayCoverage {
+        let Some((first, last)) = self.endpoints else {
+            return DayCoverage::Unobserved;
+        };
+        if start_ms >= end_ms || first >= end_ms || last < start_ms {
+            DayCoverage::Unobserved
+        } else if first <= start_ms && last >= end_ms - 1 {
+            DayCoverage::Observed
+        } else {
+            DayCoverage::Partial
+        }
+    }
+}
+
+pub(crate) fn observed_bounds(
     connection: &Connection,
     end_ms: i64,
-    timezone: Tz,
-    platform: Option<Platform>,
-) -> Result<Vec<(NaiveDate, NaiveDate)>> {
+    selected: Option<Platform>,
+) -> Result<Vec<ObservedBounds>> {
+    // The platform/time index can seek each end independently, skipping duplicate observations.
     let mut statement = prepare_usage(
         connection,
-        "SELECT min(at_ms), max(at_ms) FROM canonical
-         WHERE (?3 IS NULL OR platform = ?3) GROUP BY platform",
+        "SELECT (SELECT at_ms FROM canonical WHERE platform = ?3 ORDER BY at_ms LIMIT 1),
+                (SELECT at_ms FROM canonical WHERE platform = ?3 ORDER BY at_ms DESC LIMIT 1)",
     )?;
-    let mut rows = statement.query(params![i64::MIN, end_ms, platform.map(Platform::name)])?;
     let mut bounds = Vec::new();
-    while let Some(row) = rows.next()? {
-        bounds.push((
-            local_date(row.get(0)?, timezone)?,
-            local_date(row.get(1)?, timezone)?,
-        ));
+    for platform in [Platform::Antigravity, Platform::Codex] {
+        if selected.is_some_and(|filter| filter != platform) {
+            continue;
+        }
+        let endpoints = statement.query_row(params![i64::MIN, end_ms, platform.name()], |row| {
+            let first: Option<i64> = row.get(0)?;
+            let last: Option<i64> = row.get(1)?;
+            Ok(first.zip(last))
+        })?;
+        bounds.push(ObservedBounds {
+            platform,
+            endpoints,
+        });
     }
     Ok(bounds)
 }
 
 pub(crate) fn day_coverage(
     date: NaiveDate,
-    bounds: &[(NaiveDate, NaiveDate)],
-    platforms: usize,
-) -> DayCoverage {
-    if !bounds
+    timezone: Tz,
+    bounds: &[ObservedBounds],
+) -> Result<DayCoverage> {
+    let start_ms = midnight(date, timezone)?;
+    let end_ms = midnight(date.succ_opt().context("invalid usage date")?, timezone)?;
+    let mut states = bounds
         .iter()
-        .any(|&(first, last)| first <= date && date <= last)
-    {
+        .map(|source| source.coverage(start_ms, end_ms));
+    let coverage = if states.clone().all(|state| state == DayCoverage::Unobserved) {
         DayCoverage::Unobserved
-    } else if bounds.len() == platforms
-        && bounds
-            .iter()
-            .all(|&(first, last)| first < date && date < last)
-    {
+    } else if states.all(|state| state == DayCoverage::Observed) {
         DayCoverage::Observed
     } else {
         DayCoverage::Partial
-    }
+    };
+    Ok(coverage)
 }
 
 pub(crate) fn local_date(at_ms: i64, timezone: Tz) -> Result<NaiveDate> {
