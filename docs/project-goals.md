@@ -1,6 +1,6 @@
 # 项目目标与功能范围
 
-Agent Usage Dashboard 是一个本地桌面工具，用来查看当天各平台的 Token 消耗、当前订阅剩余额度和模型正在生成时的输出速度。
+TFLow 是一个本地桌面工具，用来查看当天各平台的 Token 消耗、当前订阅剩余额度和模型正在生成时的输出速度。
 
 已确定的方向是支持 **Google Antigravity 与 OpenAI Codex**，首版在 macOS 验证。桌面框架采用 Tauri 2，后端采用 Rust，前端采用 **React + TypeScript + Vite**。历史采集在本机只读运行。参考来源见 [README](../README.md#技术参考)。
 

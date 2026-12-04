@@ -1,11 +1,17 @@
-# Agent Usage Dashboard
+# TFLow
 
-一个本地桌面用量看板，可在同一界面查看 Google Antigravity 和 OpenAI Codex 的 Token 用量、额度、用量热力图和生成速度。
+TFLow 是一个本地 macOS 用量看板。你可以在同一界面查看 OpenAI Codex 和 Google Antigravity 的 Token 用量、剩余额度、用量热力图和实时生成速度。
 
 当前可通过 Rust CLI 导入本机用量记录，查询年度热力图、最近 24 小时趋势、每日用量、缓存命中、生成速度、模型健康状态和用量折算，并刷新两个平台的额度快照。
 
 功能取舍、指标口径与验收条件见 [项目目标与功能范围](docs/project-goals.md)。
 前端规划见 [组件清单](docs/frontend-component-inventory.md) 和 [组件分配清单](docs/frontend-component-allocation.md)。
+
+## 安装 macOS 版
+
+从 [GitHub Releases](https://github.com/Comet966/TFLow/releases/latest) 下载 Apple Silicon 版 DMG。挂载后将 `TFLow.app` 拖入「应用程序」，再启动 TFLow。当前发行版尚未进行 Apple 公证。
+
+首次启动会在 `~/Library/Application Support/com.powertools.agentusage/usage.sqlite3` 创建数据库，并在后台导入本机可读取的用量记录。历史记录保存在本机。
 
 ## 启动桌面开发版
 
