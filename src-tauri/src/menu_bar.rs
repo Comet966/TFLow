@@ -329,7 +329,9 @@ mod tests {
         let has_green = |image: &Image<'_>| {
             image
                 .rgba()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|pixel| pixel[..3] == [22, 128, 83] && pixel[3] > 0)
         };
         assert!(!has_green(&no_quota));
