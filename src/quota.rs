@@ -373,7 +373,7 @@ fn antigravity_quota() -> Result<Vec<QuotaBucket>> {
             "--output-format",
             "json",
             "--log-file",
-            "/dev/null",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
         ],
         false,
         |_| Ok(()),
@@ -533,6 +533,7 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
+        drop(self.child.stdin.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

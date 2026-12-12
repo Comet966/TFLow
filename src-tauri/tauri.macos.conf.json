@@ -1,0 +1,47 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "TFLow",
+        "width": 1320,
+        "height": 900,
+        "minWidth": 680,
+        "minHeight": 530,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 16,
+          "y": 16
+        },
+        "center": true
+      }
+    ]
+  },
+  "bundle": {
+    "targets": [
+      "dmg"
+    ],
+    "icon": [
+      "icons/icon.icns",
+      "icons/icon.png"
+    ],
+    "macOS": {
+      "dmg": {
+        "background": "icons/dmg-background.png",
+        "windowSize": {
+          "width": 660,
+          "height": 400
+        },
+        "appPosition": {
+          "x": 180,
+          "y": 188
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 188
+        }
+      }
+    }
+  }
+}

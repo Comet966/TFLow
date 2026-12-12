@@ -2,43 +2,39 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "TFLow",
   "mainBinaryName": "TFLow",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.powertools.agentusage",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist",
-    "features": ["desktop"]
+    "features": [
+      "desktop"
+    ]
   },
   "app": {
-    "windows": [{
-      "label": "main",
-      "title": "TFLow",
-      "width": 1320,
-      "height": 900,
-      "minWidth": 680,
-      "minHeight": 530,
-      "titleBarStyle": "Overlay",
-      "hiddenTitle": true,
-      "trafficLightPosition": { "x": 16, "y": 16 },
-      "center": true
-    }],
+    "windows": [
+      {
+        "label": "main",
+        "title": "TFLow",
+        "width": 1320,
+        "height": 900,
+        "minWidth": 680,
+        "minHeight": 530,
+        "center": true
+      }
+    ],
     "security": {
       "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["dmg"],
-    "icon": ["icons/icon.icns", "icons/icon.png"],
-    "macOS": {
-      "dmg": {
-        "background": "icons/dmg-background.png",
-        "windowSize": { "width": 660, "height": 400 },
-        "appPosition": { "x": 180, "y": 188 },
-        "applicationFolderPosition": { "x": 480, "y": 188 }
-      }
-    }
+    "icon": [
+      "icons/icon.png"
+    ],
+    "category": "Utility",
+    "shortDescription": "Local Codex and Antigravity usage dashboard"
   }
 }

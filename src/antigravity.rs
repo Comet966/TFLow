@@ -109,11 +109,23 @@ fn open_source(path: &Path, version: &DatabaseVersion) -> Result<Connection> {
         // SQLite can require writable side files for an idle WAL database.
         // When there is no WAL, read the database file without creating them.
         let absolute = path.canonicalize()?;
+        #[cfg(windows)]
+        let absolute = {
+            // canonicalize uses a verbatim path. SQLite expects file:/C:/... for drive paths.
+            let raw = absolute.to_str().context("invalid Windows database path")?;
+            let normalized = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+            let path = if let Some(share) = normalized.strip_prefix(r"UNC\") {
+                format!("////{share}")
+            } else {
+                format!("/{normalized}")
+            };
+            PathBuf::from(path.replace('\\', "/"))
+        };
         let mut uri = String::from("file:");
         for byte in absolute.as_os_str().as_encoded_bytes() {
             use std::fmt::Write;
             match *byte {
-                b'/' | b'.' | b'_' | b'-' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
+                b'/' | b':' | b'.' | b'_' | b'-' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
                     uri.push(*byte as char)
                 }
                 _ => write!(uri, "%{byte:02X}")?,
@@ -713,6 +725,21 @@ fn decode_usage<R: Read + Seek>(wire: &mut Wire<'_, R>) -> Result<Usage> {
 mod tests {
     use super::discover_roots;
     use std::fs;
+
+    #[test]
+    fn read_only_snapshot_handles_spaces_unicode_and_uri_delimiters() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("本机 #1 50%.db");
+        rusqlite::Connection::open(&path)?
+            .execute_batch("CREATE TABLE sample(n); INSERT INTO sample VALUES(42);")?;
+        let source = super::open_source(&path, &super::DatabaseVersion::at(&path)?)?;
+        assert_eq!(
+            source.query_row("SELECT n FROM sample", [], |row| row.get::<_, i64>(0))?,
+            42
+        );
+        assert!(source.execute("DELETE FROM sample", []).is_err());
+        Ok(())
+    }
 
     #[test]
     fn discovers_antigravity_acp_profiles_alongside_native_stores() {

@@ -129,6 +129,8 @@ strong, b { font-weight: 670; }
 .emphasis { font-weight: 650; }
 
 .app { height: 100%; display: grid; grid-template: var(--title-height) minmax(0,1fr) / var(--sidebar-width) minmax(0,1fr); background: var(--bg); }
+.app[data-native-title="true"] { --title-height: 0px; }
+.app[data-native-title="true"] .titlebar { display: none; }
 .titlebar {
   grid-area: 1 / 1 / 2 / 3;
   background: linear-gradient(to right, var(--sidebar) var(--sidebar-width), var(--bg) var(--sidebar-width));

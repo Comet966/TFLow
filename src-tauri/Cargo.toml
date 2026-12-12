@@ -1,7 +1,9 @@
 [package]
 name = "agent-usage-desktop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+description = "Local Codex and Antigravity usage dashboard"
+authors = ["Comet966"]
 
 [features]
 desktop = ["tauri/wry", "tauri/tray-icon", "tauri/image-png", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:tray-icon"]

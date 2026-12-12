@@ -90,7 +90,7 @@ export function SettingsPage({ prefs, onChange, ready, loadError, saveError, rel
     {ready && <Section className="settings-panel menubar-settings">
       <div className="settings-row">
         <div className="setting-label">状态栏</div>
-        <div className="segmented menubar-options" role="group" aria-label="macOS 状态栏">
+        <div className="segmented menubar-options" role="group" aria-label="状态栏">
           <button type="button" aria-pressed={prefs.menu_bar === 'both'} onClick={() => onChange({ menu_bar: 'both' })}>同时显示</button>
           <button type="button" aria-pressed={prefs.menu_bar === 'fastest'} onClick={() => onChange({ menu_bar: 'fastest' })}>TPS 更高者</button>
         </div>
