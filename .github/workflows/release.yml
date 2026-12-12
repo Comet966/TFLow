@@ -3,7 +3,6 @@ name: Desktop packages
 on:
   workflow_dispatch:
   push:
-    branches: ['feat/windows-linux-support']
     tags: ['v*']
 
 permissions:
@@ -101,7 +100,19 @@ jobs:
         shell: bash
         run: |
           cd release
-          python -c 'import hashlib,pathlib; [print(hashlib.sha256(p.read_bytes()).hexdigest(),p.name,sep="  ") for p in sorted(pathlib.Path(".").glob("TFLow_*"))]' > SHA256SUMS.txt
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          packages = sorted(Path.cwd().glob("TFLow_*"))
+          if not packages:
+              raise SystemExit("Missing release packages")
+          with open("SHA256SUMS.txt", "w", encoding="utf-8", newline="\n") as output:
+              for package in packages:
+                  with package.open("rb") as stream:
+                      digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                  print(digest, package.name, sep="  ", file=output)
+          PY
           cat SHA256SUMS.txt
       - uses: actions/upload-artifact@v6
         with:
