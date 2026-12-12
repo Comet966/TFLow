@@ -232,8 +232,9 @@ pub struct Sources {
 
 impl Sources {
     pub fn local() -> Result<Self> {
-        let home = PathBuf::from(env::var_os("HOME").context("HOME is not set")?);
+        let home = env::home_dir().context("cannot find the current user profile")?;
         let codex_home = env::var_os("CODEX_HOME")
+            .filter(|path| !path.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".codex"));
         let t3_home = env::var_os("T3CODE_HOME")

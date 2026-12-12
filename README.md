@@ -1,23 +1,41 @@
 # TFLow
 
-TFLow 是一个本地 macOS 用量看板。你可以在同一界面查看 OpenAI Codex 和 Google Antigravity 的 Token 用量、剩余额度、用量热力图和实时生成速度。
+TFLow 是一款适用于 macOS、Windows 和 Linux 的本地用量看板。你可以在同一界面查看 OpenAI Codex 和 Google Antigravity 的 Token 用量、剩余额度、用量热力图和实时生成速度。
 
 当前可通过 Rust CLI 导入本机用量记录，查询年度热力图、最近 24 小时趋势、每日用量、缓存命中、生成速度、模型健康状态和用量折算，并刷新两个平台的额度快照。
 
 功能取舍、指标口径与验收条件见 [项目目标与功能范围](docs/project-goals.md)。
 前端规划见 [组件清单](docs/frontend-component-inventory.md) 和 [组件分配清单](docs/frontend-component-allocation.md)。
 
-## 安装 macOS 版
+## 安装
 
-从 [GitHub Releases](https://github.com/Comet966/TFLow/releases/latest) 下载 Apple Silicon 版 DMG。挂载后将 `TFLow.app` 拖入「应用程序」，再启动 TFLow。当前发行版尚未进行 Apple 公证。
+已发布的安装包见 [GitHub Releases](https://github.com/Comet966/TFLow/releases)。测试构建见 [Desktop packages](https://github.com/Comet966/TFLow/actions/workflows/release.yml) 中对应提交的 Artifacts。下载后先解压构建产物的 ZIP。
 
-首次启动会在 `~/Library/Application Support/com.powertools.agentusage/usage.sqlite3` 创建数据库，并在后台导入本机可读取的用量记录。历史记录保存在本机。
+| 系统 | 安装包与用法 | 状态栏和窗口 |
+| --- | --- | --- |
+| Windows x64 | 运行 `TFLow_0.2.0_Windows_x64-setup.exe`，默认安装到当前用户，使用 WebView2 | 悬停托盘图标或右键查看 TPS 和剩余额度。关闭窗口后可左键托盘图标恢复，右键退出。 |
+| Linux x86_64 | Debian 系可用 `sudo apt install ./TFLow_0.2.0_Linux_amd64.deb`。使用 AppImage 时先运行 `chmod +x TFLow_0.2.0_Linux_x86_64.AppImage`，然后双击运行。 | 托盘依赖桌面的 AppIndicator 支持，面板无法显示数字时可在菜单查看。关闭窗口直接退出。 |
+| macOS Apple Silicon | 挂载 DMG，将 `TFLow.app` 拖入「应用程序」 | 点击菜单栏图标恢复窗口，右键退出。 |
 
-Codex 订阅额度通过本机可用的 Codex App Server 读取。如果提示找不到 Codex，请按[官方指南](https://learn.chatgpt.com/docs/codex/cli)安装 Codex CLI，用 `codex login` 登录 ChatGPT，再刷新额度。菜单栏显示由 TFLow 的「设置 → 状态栏」和 macOS 的菜单栏可见性共同决定。
+Windows 构建未使用发布者证书签名。macOS 构建采用本地临时签名，未进行 Apple 公证。
+
+首次启动会在应用数据目录中创建 `usage.sqlite3` 并导入本机记录。默认目录如下。
+
+- Windows 使用 `%APPDATA%\com.powertools.agentusage`。
+- Linux 使用 `$XDG_DATA_HOME/com.powertools.agentusage`，默认是 `~/.local/share/com.powertools.agentusage`。
+- macOS 使用 `~/Library/Application Support/com.powertools.agentusage`。
+
+Codex 订阅额度通过本机 Codex App Server 读取。找不到客户端时请安装 Codex CLI，运行 `codex login` 登录 ChatGPT 后刷新。Antigravity 额度依赖本机已登录的 `agy` 命令。没有 CLI 时仍可读取本地用量日志。Windows 版本默认读取当前 Windows 用户配置文件下的数据，WSL 内的文件和 CLI 不会自动映射到 Windows。
+
+## 跨平台构建
+
+长期维护 `main`，在短期功能分支开发，验证后合并。公共配置在 `src-tauri/tauri.conf.json`，平台差异分别位于 `tauri.windows.conf.json`、`tauri.linux.conf.json` 和 `tauri.macos.conf.json`。调整 macOS 窗口参数时请注意 Tauri 的窗口数组会整体覆盖公共配置。
+
+推送版本标签或手动运行 [Desktop packages](.github/workflows/release.yml) 后，三个原生构建环境分别执行 Rust 和 IPC 测试、打包及首次启动检查，并上传带 SHA-256 校验文件的产物。工作流只有仓库读取权限，不会自动创建公开 Release。Windows 测试静默安装后的程序，Linux 测试解包后的 DEB 和 AppImage，macOS 测试应用包并验证 DMG。启动测试使用临时数据库、合成日志和模拟额度客户端，不访问真实账号。
 
 ## 启动桌面开发版
 
-在 macOS 上准备 Node.js 22.12 或更新版本、Rust 和 Xcode 命令行工具，然后在仓库根目录运行：
+准备 Node.js 22.12 或更新版本、稳定版 Rust 和对应平台的 [Tauri 开发依赖](https://v2.tauri.app/start/prerequisites/)，然后在仓库根目录运行以下命令。
 
 ```sh
 npm ci
@@ -88,7 +106,7 @@ API 等价费用采用内置版本的 OpenAI API 和 Gemini Developer API Standa
 
 ## 技术栈
 
-- **桌面框架**采用 Tauri 2。首版在 macOS 验证，界面由系统的 WKWebView 渲染。
+- **桌面框架**采用 Tauri 2。Windows、Linux 和 macOS 分别通过 WebView2、WebKitGTK 和 WKWebView 渲染界面。
 - **后端**使用 Rust，在 Tauri 主进程内增量读取 Codex JSONL、只读访问 Antigravity SQLite，并负责用量聚合、额度查询和速度计算。
 - **前端**采用 **React + TypeScript + Vite**。React 负责界面组件，Vite 负责开发和构建。发布版由 Tauri 加载构建后的静态资源，通过 Tauri IPC 与 Rust 后端交互。
 
@@ -127,7 +145,7 @@ API 等价费用采用内置版本的 OpenAI API 和 Gemini Developer API Standa
 | 主题与配色 | 支持浅色、深色与跟随系统。配色应用于窗口、侧栏、面板和图表。 |
 | 用量折算 | 按模型与 Token 类别的费率计算参考消耗，显示费率来源和单位。官方额度、参考 credits 和 API 等价费用各自标注。 |
 | 生成速度 | 显示活跃会话的实时速度和最近请求的平均速度（tok/s）。进行中的估算值和响应完成后的速度分开标注。 |
-| macOS 菜单栏 | 每 250 毫秒刷新过去 3 秒的 TPS。按平台累加窗口内已完成请求和生成中估算的贡献，已完成记录接替对应估算。可同时显示 GPT 和 Agy，也可仅显示 TPS 更高的平台。绿弧表示剩余可用额度。 |
+| 系统托盘与菜单栏 | 每 250 毫秒刷新过去 3 秒的 TPS。按平台累加窗口内已完成请求和生成中估算的贡献，已完成记录接替对应估算。可同时显示 GPT 和 Agy，也可仅显示 TPS 更高的平台。绿弧表示剩余可用额度。 |
 | 数据源状态 | 显示各平台的历史覆盖范围和最近一次更新。记录缺失、读取失败和实际零用量使用不同状态。 |
 
 ## 后端思路

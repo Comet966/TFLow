@@ -1,41 +1,177 @@
-use std::path::PathBuf;
-use std::process::Command;
-#[cfg(target_os = "macos")]
-use std::{ffi::OsStr, path::Path};
+use std::{env, path::PathBuf, process::Command};
+
+#[cfg(unix)]
+use std::path::Path;
 
 pub(super) fn commands(name: &str, args: &[&str]) -> Vec<Command> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    #[cfg(target_os = "macos")]
+    let home = env::home_dir();
+    let path = env::var_os("PATH");
+    #[cfg(unix)]
     {
-        let path = std::env::var_os("PATH");
-        macos_commands(
-            name,
-            args,
-            path.as_deref(),
-            home.as_deref(),
-            Path::new("/Applications"),
-        )
+        let apps = cfg!(target_os = "macos").then_some(Path::new("/Applications"));
+        let commands = unix_commands(name, args, path.as_deref(), home.as_deref(), apps);
+        #[cfg(target_os = "linux")]
+        let commands = linux::host_commands(commands);
+        commands
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-        std::iter::once(PathBuf::from(name))
-            .chain(home.map(|home| home.join(".local/bin").join(name)))
-            .map(|path| {
-                let mut command = Command::new(path);
-                command.args(args);
-                command
-            })
-            .collect()
+        let mut dirs: Vec<_> = path.iter().flat_map(env::split_paths).collect();
+        if let Some(home) = home {
+            dirs.extend(
+                [
+                    ".local/bin",
+                    ".cargo/bin",
+                    ".antigravity/bin",
+                    ".volta/bin",
+                    "scoop/shims",
+                    ".npm-global",
+                ]
+                .map(|p| home.join(p)),
+            );
+        }
+        if let Some(roaming) = env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(roaming).join("npm"));
+        }
+        if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            dirs.extend(
+                [
+                    "Microsoft/WindowsApps",
+                    "Programs/Antigravity/bin",
+                    "Programs/Antigravity/resources/app/bin",
+                    "Volta/bin",
+                ]
+                .map(|p| local.join(p)),
+            );
+        }
+        windows_commands(name, args, dirs)
     }
 }
 
-#[cfg(target_os = "macos")]
-fn macos_commands(
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn outside_bundle(paths: &OsStr, bundle: &Path) -> Option<std::ffi::OsString> {
+        env::join_paths(
+            env::split_paths(paths).filter(|p| !p.as_os_str().is_empty() && !p.starts_with(bundle)),
+        )
+        .ok()
+    }
+
+    pub(super) fn host_commands(mut commands: Vec<Command>) -> Vec<Command> {
+        // AppRun prepends its own runtime to PATH and library search paths.
+        // Also detect extracted AppImages, where APPDIR may be absent.
+        let Ok(exe) = env::current_exe() else {
+            return commands;
+        };
+        let Some(bundle) = exe
+            .ancestors()
+            .nth(3)
+            .filter(|root| exe.starts_with(root.join("usr/bin")) && root.join("AppRun").is_file())
+        else {
+            return commands;
+        };
+        commands.retain(|cmd| !Path::new(cmd.get_program()).starts_with(bundle));
+        for cmd in &mut commands {
+            let path = cmd.get_envs().find_map(|(key, value)| {
+                if key == "PATH" {
+                    outside_bundle(value?, bundle)
+                } else {
+                    None
+                }
+            });
+            if let Some(path) = path {
+                cmd.env("PATH", path);
+            }
+            for key in ["LD_LIBRARY_PATH", "PYTHONPATH", "XDG_DATA_DIRS", "PERLLIB"] {
+                if let Some(value) = env::var_os(key) {
+                    match outside_bundle(&value, bundle) {
+                        Some(rest) if !rest.is_empty() => {
+                            cmd.env(key, rest);
+                        }
+                        _ => {
+                            cmd.env_remove(key);
+                        }
+                    }
+                }
+            }
+            for key in [
+                "PYTHONHOME",
+                "APPDIR",
+                "APPIMAGE",
+                "GSETTINGS_SCHEMA_DIR",
+                "GDK_PIXBUF_MODULE_FILE",
+                "GTK_PATH",
+            ] {
+                if env::var_os(key).is_some_and(|v| Path::new(&v).starts_with(bundle)) {
+                    cmd.env_remove(key);
+                }
+            }
+        }
+        commands
+    }
+
+    #[test]
+    fn appimage_does_not_replace_host_library_paths() {
+        let paths = OsStr::new(
+            "/tmp/App Dir/usr/lib:/opt/node/lib:/tmp/App Dir/lib:/tmp/App Directory/lib:",
+        );
+        assert_eq!(
+            outside_bundle(paths, Path::new("/tmp/App Dir")).unwrap(),
+            "/opt/node/lib:/tmp/App Directory/lib"
+        );
+    }
+}
+
+#[cfg(windows)]
+fn windows_commands(name: &str, args: &[&str], mut dirs: Vec<PathBuf>) -> Vec<Command> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|p| p.is_absolute() && seen.insert(p.clone()));
+    let mut commands = Vec::new();
+    for dir in &dirs {
+        for extension in ["exe", "cmd", "bat"] {
+            let exe = dir.join(name).with_extension(extension);
+            if !exe.is_file() {
+                continue;
+            }
+            // npm creates a .cmd shim. All arguments come from fixed quota commands.
+            let mut cmd = Command::new(exe);
+            cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+            if let Ok(path) = env::join_paths(std::iter::once(dir).chain(&dirs)) {
+                cmd.env("PATH", path);
+            }
+            commands.push(cmd);
+        }
+    }
+    commands
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_finds_npm_shims_without_a_console() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let npm = dir.path().join("用户 npm");
+    std::fs::create_dir(&npm)?;
+    std::fs::write(npm.join("codex.cmd"), "@echo off\r\necho %~1\r\n")?;
+    let mut commands = windows_commands("codex", &["app-server"], vec![npm.clone(), npm]);
+    assert_eq!(commands.len(), 1);
+    let result = commands[0].output()?;
+    assert!(result.status.success());
+    assert_eq!(String::from_utf8(result.stdout)?.trim(), "app-server");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unix_commands(
     name: &str,
     args: &[&str],
-    inherited: Option<&OsStr>,
+    inherited: Option<&std::ffi::OsStr>,
     home: Option<&Path>,
-    system_apps: &Path,
+    system_apps: Option<&Path>,
 ) -> Vec<Command> {
     use std::collections::HashSet;
     use std::os::unix::fs::PermissionsExt;
@@ -50,6 +186,9 @@ fn macos_commands(
         directories.extend(
             [
                 ".local/bin",
+                ".cargo/bin",
+                ".npm/bin",
+                ".antigravity/bin",
                 ".npm-global/bin",
                 ".volta/bin",
                 ".asdf/shims",
@@ -61,6 +200,7 @@ fn macos_commands(
     directories.extend(
         [
             "/opt/homebrew/bin",
+            "/snap/bin",
             "/usr/local/bin",
             "/usr/bin",
             "/bin",
@@ -84,19 +224,13 @@ fn macos_commands(
         }
     }
     let mut seen = HashSet::new();
-    directories.retain(|directory| seen.insert(directory.clone()));
+    directories.retain(|directory| directory.is_absolute() && seen.insert(directory.clone()));
 
     let mut executables: Vec<_> = directories
         .iter()
-        .map(|directory| {
-            if directory.as_os_str().is_empty() {
-                Path::new(".").join(name)
-            } else {
-                directory.join(name)
-            }
-        })
+        .map(|directory| directory.join(name))
         .collect();
-    if name == "codex" {
+    if let Some(system_apps) = system_apps.filter(|_| name == "codex") {
         for root in home
             .map(|home| home.join("Applications"))
             .into_iter()
@@ -135,7 +269,7 @@ fn macos_commands(
         .collect()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn versioned_bins(root: &Path, bin: &str) -> Vec<PathBuf> {
     let mut versions: Vec<_> = std::fs::read_dir(root)
         .into_iter()
@@ -157,13 +291,13 @@ fn versioned_bins(root: &Path, bin: &str) -> Vec<PathBuf> {
     versions.into_iter().map(|(_, path)| path).collect()
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn finder_can_find_node_managed_and_bundled_codex() -> anyhow::Result<()> {
+    fn desktop_can_find_node_managed_and_bundled_codex() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let home = directory.path();
         let apps = home.join("System Applications");
@@ -175,12 +309,12 @@ mod tests {
             std::fs::write(executable, b"#!/bin/sh\nexit 0\n")?;
             std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700))?;
         }
-        let candidates = macos_commands(
+        let candidates = unix_commands(
             "codex",
             &["app-server"],
             Some(home.as_os_str()),
             Some(home),
-            &apps,
+            Some(&apps),
         );
         // Other installed CLIs may be available in system paths. Match this fixture only.
         let fixture: Vec<_> = candidates

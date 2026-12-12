@@ -4,11 +4,6 @@ use agent_usage::{
     AppearancePreferences, LIVE_TPS_INTERVAL, LIVE_TPS_WINDOW, MenuBarMode, Platform, QuotaBucket,
     UsageFilter, VisiblePlatforms,
 };
-use objc2_app_kit::{
-    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColor,
-    NSForegroundColorAttributeName,
-};
-use objc2_foundation::{MainThreadMarker, NSArray, NSMutableCopying, NSRange};
 use tauri::{
     AppHandle, Manager, Runtime,
     image::Image,
@@ -17,6 +12,23 @@ use tauri::{
 };
 
 use crate::{Backend, PLATFORMS};
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::render_tray;
+#[cfg(not(target_os = "macos"))]
+mod desktop;
+#[cfg(not(target_os = "macos"))]
+use desktop::render_tray;
+
+struct Item<R: Runtime> {
+    tray: TrayIcon<R>,
+    #[cfg(not(target_os = "macos"))]
+    summary: MenuItem<R>,
+    #[cfg(not(target_os = "macos"))]
+    name: &'static str,
+}
 
 const ICON_SIZE: usize = 36;
 const LOGO_SIZE: usize = 23;
@@ -74,38 +86,6 @@ fn title(speed: Option<f64>) -> String {
     format!("{:.0} {SPEED_UNIT}", speed.unwrap_or_default().trunc())
 }
 
-fn style_speed_unit(tray: &tray_icon::TrayIcon) {
-    let Some(button) =
-        MainThreadMarker::new().and_then(|marker| tray.ns_status_item()?.button(marker))
-    else {
-        return;
-    };
-    let attributed = button.attributedTitle().mutableCopy();
-    let Some(start) = attributed.length().checked_sub(SPEED_UNIT.len()) else {
-        return;
-    };
-    // AppKit expects an NSColor value for foregroundColor. The range is in UTF-16 units.
-    unsafe {
-        attributed.addAttribute_value_range(
-            NSForegroundColorAttributeName,
-            &NSColor::secondaryLabelColor(),
-            NSRange::new(start, SPEED_UNIT.len()),
-        );
-    }
-    button.setAttributedTitle(&attributed);
-}
-
-fn status_bar_is_dark(tray: &tray_icon::TrayIcon) -> Option<bool> {
-    let button = tray.ns_status_item()?.button(MainThreadMarker::new()?)?;
-    let appearance = button.effectiveAppearance();
-    // These AppKit names are process-lifetime constants.
-    let dark_aqua = unsafe { NSAppearanceNameDarkAqua };
-    let preferred = NSArray::from_slice(&[unsafe { NSAppearanceNameAqua }, dark_aqua]);
-    appearance
-        .bestMatchFromAppearancesWithNames(&preferred)
-        .map(|name| &*name == dark_aqua)
-}
-
 fn remaining_quota(buckets: &[QuotaBucket]) -> Option<f64> {
     // A platform may have separate windows. Prefer the closest limit in the five-hour window.
     let minimum = |only_five_hour: bool| {
@@ -148,59 +128,8 @@ fn visibility(
 #[derive(Clone, Copy)]
 struct Rendered {
     status: Status,
+    #[cfg(target_os = "macos")]
     dark: bool,
-}
-
-fn render_tray<R: Runtime>(
-    tray: &TrayIcon<R>,
-    logo: Image<'static>,
-    visible: bool,
-    status: Status,
-    prior: Option<Rendered>,
-) -> tauri::Result<Option<Rendered>> {
-    tray.with_inner_tray_icon(move |native| -> tauri::Result<Option<Rendered>> {
-        let showing = native.ns_status_item().is_some();
-        if !visible {
-            if showing {
-                native.set_visible(false)?;
-            }
-            return Ok(None);
-        }
-        if !showing {
-            native.set_visible(true)?;
-        }
-        if let Some(item) = native.ns_status_item()
-            && !item.isVisible()
-        {
-            item.setVisible(true);
-        }
-        let dark =
-            status_bar_is_dark(native).unwrap_or_else(|| prior.is_some_and(|drawn| drawn.dark));
-        if !showing
-            || prior.is_none_or(|drawn| {
-                drawn.dark != dark || drawn.status.remaining != status.remaining
-            })
-        {
-            let image = badge(&logo, status.remaining, dark);
-            // 36 Retina pixels are 18 points. Keep the ring aligned with other status items.
-            let icon = tray_icon::Icon::from_rgba_with_scale(
-                image.rgba().to_vec(),
-                image.width(),
-                image.height(),
-                2.0,
-            )?;
-            native.set_icon(Some(icon))?;
-        }
-        let text = title(status.tps);
-        if !showing
-            || prior.is_none_or(|drawn| drawn.dark != dark || title(drawn.status.tps) != text)
-        {
-            // Keep the plain title cached for item recreation and native hit testing.
-            native.set_title(Some(text));
-            style_speed_unit(native);
-        }
-        Ok(Some(Rendered { status, dark }))
-    })?
 }
 
 pub fn open_window<R: Runtime>(app: &AppHandle<R>) {
@@ -215,15 +144,26 @@ fn create_tray<R: Runtime>(
     app: &AppHandle<R>,
     platform: Platform,
     logo: &Image<'_>,
-) -> tauri::Result<TrayIcon<R>> {
+) -> tauri::Result<Item<R>> {
     let (id, name) = match platform {
         Platform::Codex => ("agent-usage-codex", "GPT"),
         Platform::Antigravity => ("agent-usage-antigravity", "Gemini"),
     };
     let open = MenuItem::with_id(app, "agent-usage-open", "打开 TFLow", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "agent-usage-quit", "退出 TFLow", true, None::<&str>)?;
+    #[cfg(target_os = "macos")]
     let menu = Menu::with_items(app, &[&open, &quit])?;
-    TrayIconBuilder::with_id(id)
+    #[cfg(not(target_os = "macos"))]
+    let summary = MenuItem::with_id(
+        app,
+        format!("{id}-speed"),
+        format!("{name} · 0 TPS"),
+        false,
+        None::<&str>,
+    )?;
+    #[cfg(not(target_os = "macos"))]
+    let menu = Menu::with_items(app, &[&summary, &open, &quit])?;
+    let tray = TrayIconBuilder::with_id(id)
         .autosave_name(id)
         .menu(&menu)
         .tooltip(name)
@@ -242,7 +182,16 @@ fn create_tray<R: Runtime>(
                 open_window(tray.app_handle());
             }
         })
-        .build(app)
+        .build(app)?;
+    #[cfg(not(target_os = "macos"))]
+    tray.set_visible(false)?;
+    Ok(Item {
+        tray,
+        #[cfg(not(target_os = "macos"))]
+        summary,
+        #[cfg(not(target_os = "macos"))]
+        name,
+    })
 }
 
 pub(super) fn attach<R: Runtime>(app: &AppHandle<R>, backend: Backend) -> tauri::Result<()> {
@@ -380,7 +329,9 @@ mod tests {
         let has_green = |image: &Image<'_>| {
             image
                 .rgba()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|pixel| pixel[..3] == [22, 128, 83] && pixel[3] > 0)
         };
         assert!(!has_green(&no_quota));

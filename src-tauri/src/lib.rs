@@ -17,7 +17,7 @@ use tauri::{AppHandle, Builder, Emitter, Manager, RunEvent, Runtime, State};
 
 mod preferences;
 
-#[cfg(all(feature = "desktop", target_os = "macos"))]
+#[cfg(feature = "desktop")]
 pub mod menu_bar;
 
 const PLATFORMS: [Platform; 2] = [Platform::Codex, Platform::Antigravity];
@@ -582,8 +582,8 @@ pub fn attach<R: Runtime>(builder: Builder<R>, options: BackendOptions) -> Build
                             if let Ok(saved) = backend.appearance() {
                                 apply_native_theme(app, saved.theme);
                             }
-                            // AppKit status items require the main event loop to be running.
-                            #[cfg(all(feature = "desktop", target_os = "macos"))]
+                            // Native tray items require the main event loop to be running.
+                            #[cfg(feature = "desktop")]
                             if let Err(error) = menu_bar::attach(app, backend.inner().clone()) {
                                 eprintln!("TFLow menu bar unavailable: {error}");
                             }

@@ -177,7 +177,7 @@ function App() {
 
   const current = pages[currentIndex]!
   const Icon = current.Icon
-  return <div className="app">
+  return <div className="app" data-native-title={!navigator.platform.startsWith('Mac')}>
     <div className="titlebar" data-tauri-drag-region aria-hidden="true" />
     <aside className="sidebar">
       <div className="app-brand"><AppMark /><span>TFLow</span></div>

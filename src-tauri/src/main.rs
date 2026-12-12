@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use agent_usage_desktop::{BackendOptions, attach};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use tauri::Manager;
 
 fn main() {
@@ -14,7 +14,7 @@ fn main() {
         ..BackendOptions::default()
     };
     let builder = attach(tauri::Builder::default(), options);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let builder = builder.on_window_event(|window, event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event
             && window.label() == "main"
@@ -29,12 +29,12 @@ fn main() {
     builder
         .build(tauri::generate_context!())
         .expect("failed to initialize Agent Usage")
-        .run(|_app, event| {
+        .run(|_app, _event| {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen {
                 has_visible_windows: false,
                 ..
-            } = event
+            } = _event
             {
                 agent_usage_desktop::menu_bar::open_window(_app);
             }
