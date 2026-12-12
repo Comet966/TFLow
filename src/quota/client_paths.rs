@@ -9,7 +9,10 @@ pub(super) fn commands(name: &str, args: &[&str]) -> Vec<Command> {
     #[cfg(unix)]
     {
         let apps = cfg!(target_os = "macos").then_some(Path::new("/Applications"));
-        unix_commands(name, args, path.as_deref(), home.as_deref(), apps)
+        let commands = unix_commands(name, args, path.as_deref(), home.as_deref(), apps);
+        #[cfg(target_os = "linux")]
+        let commands = linux::host_commands(commands);
+        commands
     }
     #[cfg(windows)]
     {
@@ -42,6 +45,83 @@ pub(super) fn commands(name: &str, args: &[&str]) -> Vec<Command> {
             );
         }
         windows_commands(name, args, dirs)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn outside_bundle(paths: &OsStr, bundle: &Path) -> Option<std::ffi::OsString> {
+        env::join_paths(
+            env::split_paths(paths).filter(|p| !p.as_os_str().is_empty() && !p.starts_with(bundle)),
+        )
+        .ok()
+    }
+
+    pub(super) fn host_commands(mut commands: Vec<Command>) -> Vec<Command> {
+        // AppRun prepends its own runtime to PATH and library search paths.
+        // Also detect extracted AppImages, where APPDIR may be absent.
+        let Ok(exe) = env::current_exe() else {
+            return commands;
+        };
+        let Some(bundle) = exe
+            .ancestors()
+            .nth(3)
+            .filter(|root| exe.starts_with(root.join("usr/bin")) && root.join("AppRun").is_file())
+        else {
+            return commands;
+        };
+        commands.retain(|cmd| !Path::new(cmd.get_program()).starts_with(bundle));
+        for cmd in &mut commands {
+            let path = cmd.get_envs().find_map(|(key, value)| {
+                if key == "PATH" {
+                    outside_bundle(value?, bundle)
+                } else {
+                    None
+                }
+            });
+            if let Some(path) = path {
+                cmd.env("PATH", path);
+            }
+            for key in ["LD_LIBRARY_PATH", "PYTHONPATH", "XDG_DATA_DIRS", "PERLLIB"] {
+                if let Some(value) = env::var_os(key) {
+                    match outside_bundle(&value, bundle) {
+                        Some(rest) if !rest.is_empty() => {
+                            cmd.env(key, rest);
+                        }
+                        _ => {
+                            cmd.env_remove(key);
+                        }
+                    }
+                }
+            }
+            for key in [
+                "PYTHONHOME",
+                "APPDIR",
+                "APPIMAGE",
+                "GSETTINGS_SCHEMA_DIR",
+                "GDK_PIXBUF_MODULE_FILE",
+                "GTK_PATH",
+            ] {
+                if env::var_os(key).is_some_and(|v| Path::new(&v).starts_with(bundle)) {
+                    cmd.env_remove(key);
+                }
+            }
+        }
+        commands
+    }
+
+    #[test]
+    fn appimage_does_not_replace_host_library_paths() {
+        let paths = OsStr::new(
+            "/tmp/App Dir/usr/lib:/opt/node/lib:/tmp/App Dir/lib:/tmp/App Directory/lib:",
+        );
+        assert_eq!(
+            outside_bundle(paths, Path::new("/tmp/App Dir")).unwrap(),
+            "/opt/node/lib:/tmp/App Directory/lib"
+        );
     }
 }
 

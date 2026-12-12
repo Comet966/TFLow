@@ -55,7 +55,7 @@ def prepare(root):
                 "@echo off\n" + subprocess.list2cmdline(command) + " %*\n")
         else:
             exe = root / name
-            exe.write_text('#!/bin/sh\nunset LD_LIBRARY_PATH\nexec ' + shlex.join(command) + ' "$@"\n')
+            exe.write_text('#!/bin/sh\nexec ' + shlex.join(command) + ' "$@" 2>>"$HOME/fixture.log"\n')
             exe.chmod(0o700)
     return dict(os.environ, HOME=str(root), USERPROFILE=str(root), CODEX_HOME=str(codex),
                 PATH=str(root) + os.pathsep + os.environ["PATH"], T3CODE_HOME=str(root / ".t3"),
@@ -100,6 +100,11 @@ if __name__ == "__main__":
             app = subprocess.Popen([str(Path(sys.argv[1]).resolve())], env=prepare(root))
             try:
                 check(app, root / "usage.sqlite3")
+            except Exception:
+                log = root / "fixture.log"
+                if log.is_file():
+                    print(log.read_text(errors="replace")[-2000:], file=sys.stderr)
+                raise
             finally:
                 app.terminate()
                 app.wait(timeout=15)

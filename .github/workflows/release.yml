@@ -81,10 +81,10 @@ jobs:
           test "$(dpkg-deb -f release/*.deb Architecture)" = amd64
           dpkg-deb -x release/*.deb deb-root
           export WEBKIT_DISABLE_DMABUF_RENDERER=1
-          dbus-run-session -- xvfb-run -a python scripts/smoke.py deb-root/usr/bin/TFLow
+          xvfb-run -a dbus-run-session -- python scripts/smoke.py deb-root/usr/bin/TFLow
           chmod +x release/*.AppImage
           release/*.AppImage --appimage-extract >/dev/null
-          dbus-run-session -- xvfb-run -a python scripts/smoke.py squashfs-root/AppRun
+          xvfb-run -a dbus-run-session -- python scripts/smoke.py squashfs-root/AppRun
       - name: Build and verify Apple Silicon DMG
         if: runner.os == 'macOS'
         run: |
