@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 
 use crate::{Platform, UsageStore};
 
+mod client_paths;
+
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(20);
 const REFRESH_LEASE_MS: i64 = 30_000;
 const MAX_OUTPUT: usize = 1024 * 1024;
@@ -60,8 +62,7 @@ pub fn current_account(platform: Platform) -> Result<Option<CurrentAccount>> {
         return Ok(None);
     }
     let mut client = codex_client()?;
-    client.send(json!({"id": 2, "method": "account/read", "params": {"refreshToken": false}}))?;
-    let result = client.rpc_result(2)?;
+    let result = read_codex_account(&mut client, 2)?;
     Ok(result.get("account").and_then(|account| {
         Some(CurrentAccount {
             kind: account.get("type")?.as_str()?.to_owned(),
@@ -328,23 +329,43 @@ fn percent(value: f64) -> Result<f64> {
 }
 
 fn codex_client() -> Result<Client> {
-    let mut client = Client::start("codex", &["app-server"], true)?;
-    client.send(json!({"id": 1, "method": "initialize", "params": {
-        "clientInfo": {"name": "agent_usage", "version": env!("CARGO_PKG_VERSION")}
-    }}))?;
-    client.rpc_result(1)?;
-    client.send(json!({"method": "initialized"}))?;
-    Ok(client)
+    start_client("codex", &["app-server"], true, |client| {
+        client.send(json!({"id": 1, "method": "initialize", "params": {
+            "clientInfo": {"name": "agent_usage", "version": env!("CARGO_PKG_VERSION")}
+        }}))?;
+        client.rpc_result(1)?;
+        client.send(json!({"method": "initialized"}))
+    })
+}
+
+fn read_codex_account(client: &mut Client, id: u64) -> Result<Value> {
+    client.send(json!({"id": id, "method": "account/read", "params": {"refreshToken": false}}))?;
+    client.rpc_result(id)
 }
 
 fn codex_quota() -> Result<Vec<QuotaBucket>> {
     let mut client = codex_client()?;
     client.send(json!({"id": 2, "method": "account/rateLimits/read"}))?;
-    parse_codex(client.rpc_result(2)?)
+    let result = client.rpc_result(2).and_then(parse_codex);
+    if result.as_ref().is_ok_and(|buckets| !buckets.is_empty()) {
+        return result;
+    }
+    if let Ok(account) = read_codex_account(&mut client, 3) {
+        match account.get("account") {
+            Some(Value::Null) => {
+                bail!("Codex 尚未登录 ChatGPT。请在终端运行 codex login 后刷新额度。")
+            }
+            Some(account) if account.get("type").and_then(Value::as_str) == Some("apiKey") => {
+                bail!("当前 Codex 使用 API key 登录。请改用 ChatGPT 账号登录以读取订阅额度。");
+            }
+            _ => (),
+        }
+    }
+    result
 }
 
 fn antigravity_quota() -> Result<Vec<QuotaBucket>> {
-    let client = Client::start(
+    let client = start_client(
         "agy",
         &[
             "--print",
@@ -355,6 +376,7 @@ fn antigravity_quota() -> Result<Vec<QuotaBucket>> {
             "/dev/null",
         ],
         false,
+        |_| Ok(()),
     )?;
     let mut output = String::new();
     while let Some(line) = client.next_line()? {
@@ -382,6 +404,46 @@ fn antigravity_quota() -> Result<Vec<QuotaBucket>> {
     parse_antigravity(&output)
 }
 
+fn start_client(
+    name: &str,
+    args: &[&str],
+    writable: bool,
+    initialize: impl Fn(&mut Client) -> Result<()>,
+) -> Result<Client> {
+    let deadline = Instant::now() + CLIENT_TIMEOUT;
+    let mut first_failure = None;
+    for mut command in client_paths::commands(name, args) {
+        let started = Client::spawn(&mut command, writable, deadline).and_then(|mut client| {
+            initialize(&mut client)?;
+            Ok(client)
+        });
+        match started {
+            Ok(client) => return Ok(client),
+            Err(error) => {
+                if !error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+                {
+                    first_failure.get_or_insert(error);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    match (name, first_failure) {
+        ("codex", None) => {
+            bail!("找不到可运行的 Codex。请安装 Codex CLI，运行 codex login，然后刷新额度。")
+        }
+        ("codex", Some(error)) => bail!(
+            "Codex App Server 启动失败。请在终端确认 codex --version 可以运行，必要时更新 Codex。{error}"
+        ),
+        (_, None) => bail!("找不到 Antigravity CLI（agy）。请安装并登录后刷新额度。"),
+        (_, Some(error)) => bail!("Antigravity CLI 启动失败：{error}"),
+    }
+}
+
 struct Client {
     child: Child,
     lines: Receiver<io::Result<String>>,
@@ -389,51 +451,16 @@ struct Client {
 }
 
 impl Client {
-    fn start(name: &str, args: &[&str], writable: bool) -> Result<Self> {
-        #[cfg(target_os = "macos")]
-        let client_path = {
-            // Finder-launched apps do not inherit the shell's PATH for CLI shims such as Codex.
-            let inherited = std::env::var_os("PATH");
-            let mut paths: Vec<_> = inherited
-                .as_deref()
-                .into_iter()
-                .flat_map(std::env::split_paths)
-                .collect();
-            if let Some(home) = std::env::var_os("HOME") {
-                paths.push(std::path::PathBuf::from(home).join(".local/bin"));
-            }
-            paths.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
-            std::env::join_paths(paths).ok()
-        };
-        let spawn = |program: &std::ffi::OsStr| {
-            let mut command = Command::new(program);
-            #[cfg(target_os = "macos")]
-            if let Some(path) = &client_path {
-                command.env("PATH", path);
-            }
-            command
-                .args(args)
-                .stdin(if writable {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-        };
-        let mut child = spawn(name.as_ref())
-            .or_else(|error| {
-                if error.kind() != io::ErrorKind::NotFound {
-                    return Err(error);
-                }
-                let Some(home) = std::env::var_os("HOME") else {
-                    return Err(error);
-                };
-                let local = std::path::PathBuf::from(home).join(".local/bin").join(name);
-                spawn(local.as_os_str())
+    fn spawn(command: &mut Command, writable: bool, deadline: Instant) -> Result<Self> {
+        let mut child = command
+            .stdin(if writable {
+                Stdio::piped()
+            } else {
+                Stdio::null()
             })
-            .with_context(|| format!("could not start {name} for quota refresh"))?;
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
         let stdout = child
             .stdout
             .take()
@@ -461,7 +488,7 @@ impl Client {
         Ok(Self {
             child,
             lines,
-            deadline: Instant::now() + CLIENT_TIMEOUT,
+            deadline,
         })
     }
 
@@ -517,22 +544,26 @@ mod tests {
 
     #[test]
     fn codex_converts_used_percent_and_keeps_all_reported_windows() -> Result<()> {
-        let window = json!({"usedPercent":33,"windowDurationMins":10080,"resetsAt":1796460922});
+        let five_hours = json!({"usedPercent":10,"windowDurationMins":300,"resetsAt":1796460922});
+        let week = json!({"usedPercent":33,"windowDurationMins":10080,"resetsAt":1796951700});
         let buckets = parse_codex(json!({
-            "rateLimits":{"primary":window},
+            "rateLimits":{"primary":five_hours,"secondary":week},
             "rateLimitsByLimitId":{
-                "codex":{"limitId":"codex","primary":window,"secondary":null},
+                "codex":{"limitId":"codex","primary":five_hours,"secondary":week},
                 "other":{"limitName":"Other","secondary":{"usedPercent":100,"resetsAt":null}}
             }
         }))?;
-        assert_eq!(buckets.len(), 2);
-        assert_eq!(buckets[0].remaining_percent, 67.0);
+        assert_eq!(buckets.len(), 3);
+        assert_eq!(buckets[0].window_minutes, Some(300));
+        assert_eq!(buckets[0].remaining_percent, 90.0);
         assert_eq!(buckets[0].reset_at_ms, Some(1_796_460_922_000));
-        assert_eq!(buckets[1].remaining_percent, 0.0);
-        assert_eq!(buckets[1].reset_at_ms, None);
+        assert_eq!(buckets[1].window_minutes, Some(10_080));
+        assert_eq!(buckets[1].remaining_percent, 67.0);
+        assert_eq!(buckets[2].remaining_percent, 0.0);
+        assert_eq!(buckets[2].reset_at_ms, None);
         assert_eq!(
-            parse_codex(json!({"rateLimits":{"primary":window}}))?,
-            buckets[..1]
+            parse_codex(json!({"rateLimits":{"primary":five_hours,"secondary":week}}))?,
+            buckets[..2]
         );
         Ok(())
     }

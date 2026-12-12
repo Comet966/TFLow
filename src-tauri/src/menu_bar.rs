@@ -124,14 +124,15 @@ fn remaining_quota(buckets: &[QuotaBucket]) -> Option<f64> {
 fn visibility(
     preferences: &AppearancePreferences,
     status: &[Status; 2],
+    available: [bool; 2],
     last_winner: &mut usize,
 ) -> [bool; 2] {
     let allowed = match preferences.visible_platforms {
-        VisiblePlatforms::All => [true, true],
-        VisiblePlatforms::Codex => [true, false],
-        VisiblePlatforms::Antigravity => [false, true],
+        VisiblePlatforms::All => available,
+        VisiblePlatforms::Codex => [available[0], false],
+        VisiblePlatforms::Antigravity => [false, available[1]],
     };
-    if preferences.menu_bar == MenuBarMode::Both {
+    if preferences.menu_bar == MenuBarMode::Both || allowed == [false, false] {
         return allowed;
     }
     // Keep the current item on ties or when the two platforms are idle.
@@ -210,30 +211,23 @@ pub fn open_window<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-fn create_tray<R: Runtime>(app: &AppHandle<R>, platform: Platform) -> tauri::Result<TrayIcon<R>> {
+fn create_tray<R: Runtime>(
+    app: &AppHandle<R>,
+    platform: Platform,
+    logo: &Image<'_>,
+) -> tauri::Result<TrayIcon<R>> {
     let (id, name) = match platform {
         Platform::Codex => ("agent-usage-codex", "GPT"),
         Platform::Antigravity => ("agent-usage-antigravity", "Gemini"),
     };
-    let open = MenuItem::with_id(
-        app,
-        "agent-usage-open",
-        "打开 TFLow",
-        true,
-        None::<&str>,
-    )?;
-    let quit = MenuItem::with_id(
-        app,
-        "agent-usage-quit",
-        "退出 TFLow",
-        true,
-        None::<&str>,
-    )?;
+    let open = MenuItem::with_id(app, "agent-usage-open", "打开 TFLow", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "agent-usage-quit", "退出 TFLow", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &quit])?;
     TrayIconBuilder::with_id(id)
         .autosave_name(id)
         .menu(&menu)
         .tooltip(name)
+        .icon_templated(badge(logo, None, false))
         .title(title(None))
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
@@ -256,10 +250,20 @@ pub(super) fn attach<R: Runtime>(app: &AppHandle<R>, backend: Backend) -> tauri:
         Image::from_bytes(include_bytes!("../icons/tray-gpt.png"))?,
         Image::from_bytes(include_bytes!("../icons/tray-gemini.png"))?,
     ];
-    let trays = [
-        create_tray(app, Platform::Codex)?,
-        create_tray(app, Platform::Antigravity)?,
-    ];
+    let trays = std::array::from_fn::<_, 2, _>(|index| {
+        let platform = PLATFORMS[index];
+        match create_tray(app, platform, &logos[index]) {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                eprintln!("TFLow {platform:?} menu bar item failed to initialize: {error}");
+                None
+            }
+        }
+    });
+    let available = trays.each_ref().map(Option::is_some);
+    if available == [false, false] {
+        return Ok(());
+    }
     app.on_menu_event(|app, event| match event.id().as_ref() {
         "agent-usage-open" => open_window(app),
         "agent-usage-quit" => app.exit(0),
@@ -269,6 +273,7 @@ pub(super) fn attach<R: Runtime>(app: &AppHandle<R>, backend: Backend) -> tauri:
     tauri::async_runtime::spawn_blocking(move || {
         let mut status = [Status::default(); 2];
         let mut rendered = [None; 2];
+        let mut render_failed = [false; 2];
         let mut last_winner = 0;
         let mut preferences = AppearancePreferences::default();
         let mut last_context_refresh = None;
@@ -306,7 +311,7 @@ pub(super) fn attach<R: Runtime>(app: &AppHandle<R>, backend: Backend) -> tauri:
                     current.tps = None;
                 }
             }
-            let desired = visibility(&preferences, &status, &mut last_winner);
+            let desired = visibility(&preferences, &status, available, &mut last_winner);
             // Show the incoming winner before hiding the outgoing item.
             let order = if desired == [false, true] {
                 [1, 0]
@@ -314,14 +319,28 @@ pub(super) fn attach<R: Runtime>(app: &AppHandle<R>, backend: Backend) -> tauri:
                 [0, 1]
             };
             for index in order {
-                if let Ok(value) = render_tray(
-                    &trays[index],
+                let Some(tray) = &trays[index] else {
+                    continue;
+                };
+                match render_tray(
+                    tray,
                     logos[index].clone(),
                     desired[index],
                     status[index],
                     rendered[index],
                 ) {
-                    rendered[index] = value;
+                    Ok(value) => {
+                        rendered[index] = value;
+                        render_failed[index] = false;
+                    }
+                    Err(error) if !render_failed[index] => {
+                        eprintln!(
+                            "TFLow {:?} menu bar item failed to update: {error}",
+                            PLATFORMS[index]
+                        );
+                        render_failed[index] = true;
+                    }
+                    Err(_) => (),
                 }
             }
             if !backend.wait_for_next_tick(started, LIVE_TPS_INTERVAL) {
@@ -377,16 +396,37 @@ mod tests {
             remaining: None,
         });
         let mut last = 1;
-        assert_eq!(visibility(&preferences, &idle, &mut last), [true, true]);
+        assert_eq!(
+            visibility(&preferences, &idle, [true, true], &mut last),
+            [true, true]
+        );
 
         preferences.menu_bar = MenuBarMode::Fastest;
-        assert_eq!(visibility(&preferences, &status, &mut last), [true, false]);
+        assert_eq!(
+            visibility(&preferences, &status, [true, true], &mut last),
+            [true, false]
+        );
         assert_eq!(title(status[last].tps), "78 TPS");
-        assert_eq!(visibility(&preferences, &idle, &mut last), [true, false]);
+        assert_eq!(
+            visibility(&preferences, &idle, [true, true], &mut last),
+            [true, false]
+        );
         assert_eq!(title(idle[last].tps), "0 TPS");
 
+        assert_eq!(
+            visibility(&preferences, &status, [false, true], &mut last),
+            [false, true]
+        );
+        assert_eq!(
+            visibility(&preferences, &idle, [false, false], &mut last),
+            [false, false]
+        );
+
         preferences.visible_platforms = VisiblePlatforms::Antigravity;
-        assert_eq!(visibility(&preferences, &status, &mut last), [false, true]);
+        assert_eq!(
+            visibility(&preferences, &status, [true, true], &mut last),
+            [false, true]
+        );
         assert_eq!(title(status[last].tps), "56 TPS");
     }
 }

@@ -18,10 +18,9 @@ fn main() {
     let builder = builder.on_window_event(|window, event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event
             && window.label() == "main"
-            && window
-                .app_handle()
-                .tray_by_id("agent-usage-codex")
-                .is_some()
+            && ["agent-usage-codex", "agent-usage-antigravity"]
+                .into_iter()
+                .any(|id| window.app_handle().tray_by_id(id).is_some())
         {
             api.prevent_close();
             let _ = window.hide();
