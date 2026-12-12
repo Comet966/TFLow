@@ -13,6 +13,8 @@ TFLow 是一个本地 macOS 用量看板。你可以在同一界面查看 OpenAI
 
 首次启动会在 `~/Library/Application Support/com.powertools.agentusage/usage.sqlite3` 创建数据库，并在后台导入本机可读取的用量记录。历史记录保存在本机。
 
+Codex 订阅额度通过本机可用的 Codex App Server 读取。如果提示找不到 Codex，请按[官方指南](https://learn.chatgpt.com/docs/codex/cli)安装 Codex CLI，用 `codex login` 登录 ChatGPT，再刷新额度。菜单栏显示由 TFLow 的「设置 → 状态栏」和 macOS 的菜单栏可见性共同决定。
+
 ## 启动桌面开发版
 
 在 macOS 上准备 Node.js 22.12 或更新版本、Rust 和 Xcode 命令行工具，然后在仓库根目录运行：

@@ -542,10 +542,6 @@ pub fn attach<R: Runtime>(builder: Builder<R>, options: BackendOptions) -> Build
                     drop(store);
                     let backend = Backend::new(database, preferences_file);
                     app.manage(backend.clone());
-                    #[cfg(all(feature = "desktop", target_os = "macos"))]
-                    if let Err(error) = menu_bar::attach(app, backend.clone()) {
-                        eprintln!("Agent Usage menu bar unavailable: {error}");
-                    }
                     let first_scan_pending =
                         Arc::new(AtomicBool::new(options.source_interval.is_some()));
                     if let Some(interval) = options.source_interval {
@@ -585,6 +581,11 @@ pub fn attach<R: Runtime>(builder: Builder<R>, options: BackendOptions) -> Build
                         RunEvent::Ready => {
                             if let Ok(saved) = backend.appearance() {
                                 apply_native_theme(app, saved.theme);
+                            }
+                            // AppKit status items require the main event loop to be running.
+                            #[cfg(all(feature = "desktop", target_os = "macos"))]
+                            if let Err(error) = menu_bar::attach(app, backend.inner().clone()) {
+                                eprintln!("TFLow menu bar unavailable: {error}");
                             }
                         }
                         RunEvent::Exit => backend.stop(),

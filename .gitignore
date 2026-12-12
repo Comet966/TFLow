@@ -4,3 +4,7 @@
 /node_modules/
 /dist/
 .DS_Store
+
+/release/
+/.design-backups/
+/*.fig
