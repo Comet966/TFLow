@@ -71,6 +71,10 @@ jobs:
           python scripts/smoke.py "$dest/TFLow.exe"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item $installer.FullName "release/TFLow_${env:VERSION}_Windows_x64-setup.exe"
+          $portable = "release/TFLow_${env:VERSION}_Windows_x64-portable.exe"
+          Copy-Item "$dest/TFLow.exe" $portable
+          python scripts/smoke.py $portable
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Build and launch Linux packages
         if: runner.os == 'Linux'
         run: |

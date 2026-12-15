@@ -1,6 +1,6 @@
 use crate::Platform;
 
-pub(crate) const VERSION: &str = "2026-11-29";
+pub(crate) const VERSION: &str = "2026-12-15";
 pub(crate) const CODEX_CREDITS_SOURCE: &str = "https://learn.chatgpt.com/docs/pricing#token-rates";
 const GOOGLE_API_SOURCE: &str = "https://ai.google.dev/gemini-api/docs/pricing";
 const AUTO_REVIEW_SOURCE: &str = "https://help.openai.com/en/articles/12642688";
@@ -43,6 +43,12 @@ pub(crate) struct ModelRates {
 pub(crate) fn model_rates(platform: Platform, label: &str, at_ms: i64) -> Option<ModelRates> {
     let (model, source, api, credits) = match platform {
         Platform::Codex => match label {
+            "gpt-6.3-astra" => (
+                "gpt-6.3-astra",
+                "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+                [8_000_000, 400_000, 40_000_000],
+                [200_000_000, 10_000_000, 1_000_000_000],
+            ),
             "gpt-6.2-astra" => (
                 "gpt-6.2-astra",
                 "https://developers.openai.com/api/docs/models/gpt-6.2-astra",

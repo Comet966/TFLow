@@ -13,8 +13,8 @@ TFLow 是一款适用于 macOS、Windows 和 Linux 的本地用量看板。你�
 
 | 系统 | 安装包与用法 | 状态栏和窗口 |
 | --- | --- | --- |
-| Windows x64 | 运行 `TFLow_0.2.0_Windows_x64-setup.exe`，默认安装到当前用户，使用 WebView2 | 悬停托盘图标或右键查看 TPS 和剩余额度。关闭窗口后可左键托盘图标恢复，右键退出。 |
-| Linux x86_64 | Debian 系可用 `sudo apt install ./TFLow_0.2.0_Linux_amd64.deb`。使用 AppImage 时先运行 `chmod +x TFLow_0.2.0_Linux_x86_64.AppImage`，然后双击运行。 | 托盘依赖桌面的 AppIndicator 支持，面板无法显示数字时可在菜单查看。关闭窗口直接退出。 |
+| Windows x64 | 运行 `TFLow_0.2.1_Windows_x64-setup.exe`，默认安装到当前用户，使用 WebView2 | 悬停托盘图标或右键查看 TPS 和剩余额度。关闭窗口后可左键托盘图标恢复，右键退出。 |
+| Linux x86_64 | Debian 系可用 `sudo apt install ./TFLow_0.2.1_Linux_amd64.deb`。使用 AppImage 时先运行 `chmod +x TFLow_0.2.1_Linux_x86_64.AppImage`，然后双击运行。 | 托盘依赖桌面的 AppIndicator 支持，面板无法显示数字时可在菜单查看。关闭窗口直接退出。 |
 | macOS Apple Silicon | 挂载 DMG，将 `TFLow.app` 拖入「应用程序」 | 点击菜单栏图标恢复窗口，右键退出。 |
 
 Windows 构建未使用发布者证书签名。macOS 构建采用本地临时签名，未进行 Apple 公证。

@@ -748,3 +748,32 @@ fn hourly_clock_change_keeps_contiguous_buckets() {
     );
     assert!(report.models.is_empty());
 }
+
+#[test]
+fn astra_63_prices_cached_input_and_long_requests_without_scaling_credits() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("usage.sqlite3");
+    let store = UsageStore::open(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    for (input, usd, credits) in [(272_000, "1.456", "36.4"), (272_001, "2.892016", "36.4002")] {
+        db.execute(
+            "INSERT INTO usage_records (platform, key, session, model, at_ms, request,
+             input_tokens, cached_input_tokens, output_tokens, total_tokens, priority)
+             VALUES ('codex', ?1, 'fixture', 'gpt-6.3-astra', ?1, 1, ?1, 100000, 1000, ?1+1000, 30)",
+            [input],
+        ).unwrap();
+        let report = store
+            .usage_cost(input, input + 1, UsageFilter::default())
+            .unwrap();
+        let model = &report.models[0];
+        assert_eq!(model.api_model, Some("gpt-6.3-astra"));
+        assert_eq!(
+            model.totals.api_equivalent_usd.amount.unwrap().to_string(),
+            usd
+        );
+        assert_eq!(
+            model.totals.reference_credits.amount.unwrap().to_string(),
+            credits
+        );
+    }
+}
